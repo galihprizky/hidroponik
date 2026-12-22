@@ -2,7 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { runInNewContext } from 'node:vm';
+import pg from 'pg';
 import { createApp } from '../src/app.js';
+import { ingest } from '../src/mqtt/ingest.js';
 
 async function setup(t) {
   const queries = [];
@@ -85,6 +87,136 @@ test('preserves relay durations as numbers without adding a default', async (t) 
   }
   assert.equal((await post({ pump: 'pump_a', state: false, duration_ms: 5000 })).status, 400);
   assert.equal(publications.length, 5);
+});
+
+test('forwards an optional command source and rejects values the log column cannot hold', async (t) => {
+  const { base, publications } = await setup(t);
+  const post = (body) => fetch(`${base}/api/devices/hydro_tower_01/cmd/relay`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+  });
+  const commands = [
+    { pump: 'pump_a', state: true, duration_ms: 10000, source: 'MANUAL_WEB' },
+    { all_off: true, source: 'AUTO' },
+  ];
+  for (const body of commands) assert.equal((await post(body)).status, 202);
+  assert.deepEqual(publications.map(({ payload }) => payload), commands);
+  for (const source of [null, '', 'manual web', 1, 'A'.repeat(33)]) {
+    assert.equal((await post({ pump: 'pump_a', state: true, source })).status, 400);
+  }
+  assert.equal((await post({ all_off: true, state: false })).status, 400);
+  assert.equal(publications.length, 2);
+});
+
+test('exports the training view as filtered JSON or CSV without truncating', async (t) => {
+  const { base, pool } = await setup(t);
+  const queries = [];
+  const row = { device_id: 'hydro_tower_01', recorded_at: new Date('2026-12-01T00:00:00Z'), hst: -1, reason: '=1+1, "x"', estimated_ml_calc: null };
+  let rows = [row];
+  pool.query = async (query) => {
+    queries.push(query);
+    return { rows, fields: Object.keys(row).map((name) => ({ name })) };
+  };
+  const url = `${base}/api/export/training-relay-events`;
+
+  let response = await fetch(`${url}?device_id=hydro_tower_01&batch_id=2&from=2026-12-01T00:00:00Z&to=2026-12-02T00:00:00Z`);
+  assert.equal(response.status, 200);
+  assert.equal((await response.json())[0].device_id, 'hydro_tower_01');
+  assert.match(queries[0].text, /WHERE device_id = \$1 AND batch_id = \$2 AND recorded_at >= \$3 AND recorded_at <= \$4 ORDER BY/);
+  assert.deepEqual(queries[0].values, ['hydro_tower_01', '2', '2026-12-01T00:00:00Z', '2026-12-02T00:00:00Z', 100001]);
+
+  response = await fetch(`${url}?format=csv`);
+  assert.match(response.headers.get('content-type'), /text\/csv/);
+  assert.match(response.headers.get('content-disposition'), /training_relay_events\.csv/);
+  assert.equal(await response.text(),
+    'device_id,recorded_at,hst,reason,estimated_ml_calc\r\nhydro_tower_01,2026-12-01T00:00:00.000Z,-1,"\'=1+1, ""x""",\r\n');
+  assert.doesNotMatch(queries[1].text, /WHERE/);
+
+  for (const query of ['format=xml', 'batch_id=0', 'batch_id=1%20OR%201', 'device_id=a%27', 'from=2026-12-01', 'limit=5']) {
+    assert.equal((await fetch(`${url}?${query}`)).status, 400, query);
+  }
+  assert.equal(queries.length, 2);
+
+  rows = new Array(100001).fill(row);
+  assert.equal((await fetch(url)).status, 400);
+  pool.query = async () => { throw Object.assign(new Error('relation does not exist'), { code: '42P01' }); };
+  assert.equal((await fetch(url)).status, 503);
+});
+
+// Runs the real migrations against a development database inside a transaction that is always rolled back.
+test('migrations let ingest store devices and relay context that the API returns', {
+  skip: !process.env.TEST_DATABASE_URL && 'set TEST_DATABASE_URL to run against a development database',
+}, async (t) => {
+  const client = new pg.Client({ connectionString: process.env.TEST_DATABASE_URL, connectionTimeoutMillis: 5000 });
+  await client.connect();
+  t.after(async () => {
+    await client.query('ROLLBACK');
+    await client.end();
+  });
+  const migrations = [];
+  for (const file of ['001_training_context.sql', '002_relay_context_trigger.sql']) {
+    const sql = await readFile(new URL(`../migrations/${file}`, import.meta.url), 'utf8');
+    migrations.push(sql.replace(/^(BEGIN|COMMIT);\s*$/gm, ''));
+    assert.doesNotMatch(migrations.at(-1), /COMMIT/);
+  }
+  await client.query('BEGIN');
+  for (const sql of [...migrations, migrations[1]]) await client.query(sql);
+
+  const savepoints = { BEGIN: 'SAVEPOINT ingest', COMMIT: 'RELEASE SAVEPOINT ingest', ROLLBACK: 'ROLLBACK TO SAVEPOINT ingest' };
+  const db = {
+    query: (text, values) => client.query(text, values),
+    connect: async () => ({ query: (text, values) => client.query(savepoints[text] ?? text, values), release() {} }),
+  };
+  const device = 'migration_test_tower';
+  const send = (kind, data) => ingest(db, `hydroponic/${device}/${kind}`, Buffer.from(JSON.stringify(data)));
+  const deviceName = async () => (await client.query('SELECT name FROM devices WHERE device_id = $1', [device])).rows[0].name;
+
+  await send('telemetry', { mode: 'MANUAL', relays: { pump_a: false } });
+  assert.equal(await deviceName(), device);
+  await client.query("UPDATE devices SET name = 'Tower' WHERE device_id = $1", [device]);
+  await send('telemetry', { mode: 'MANUAL', relays: { pump_a: false } });
+  assert.equal(await deviceName(), 'Tower');
+
+  const batch = (await client.query(
+    `INSERT INTO crop_batches (device_id, crop_name, planted_at)
+     VALUES ($1, 'test', (NOW() AT TIME ZONE 'Asia/Jakarta')::date - 9) RETURNING batch_id`,
+    [device],
+  )).rows[0].batch_id;
+  const calibrations = (await client.query(
+    `INSERT INTO pump_calibrations (device_id, pump_key, ml_per_ms, effective_from) VALUES
+     ($1, 'pump_a', 0.001, '2000-01-01'), ($1, 'pump_a', 0.002, '2001-01-01'),
+     ($1, 'pump_a', 0.009, '2999-01-01'), ($1, 'pump_b', 0.004, '2999-01-01')
+     RETURNING calibration_id`,
+    [device],
+  )).rows.map((row) => row.calibration_id);
+
+  const base = { mode: 'MANUAL', channel: 1, pump: 'pump_a', source: 'MANUAL_MQTT' };
+  await send('event', { ...base, action: 'ON', water_before: 35 });
+  await send('event', { ...base, action: 'OFF', duration_ms: 5000, water_after: 34 });
+  // Before planting and before any calibration took effect; then explicit values.
+  await client.query(
+    `INSERT INTO relay_state_logs (device_id, mode, channel, pump, action, is_active, duration_ms, recorded_at, calibration_id, estimated_ml) VALUES
+     ($1, 'MANUAL', 2, 'pump_b', 'OFF', false, 1000, '2000-01-01T00:00:00Z', NULL, NULL),
+     ($1, 'MANUAL', 2, 'pump_b', 'OFF', false, 1000, '2000-01-02T00:00:00Z', $2, 7)`,
+    [device, calibrations[0]],
+  );
+
+  const stored = (await client.query(
+    'SELECT batch_id, calibration_id, hst_at_event, water_level_at_event, estimated_ml FROM relay_state_logs WHERE device_id = $1 ORDER BY recorded_at, id',
+    [device],
+  )).rows.map((row) => Object.values(row));
+  assert.deepEqual(stored, [
+    [batch, calibrations[3], 0, null, '4.000'],
+    [batch, calibrations[0], 0, null, '7.000'],
+    [batch, calibrations[1], 9, '35.00', null],
+    [batch, calibrations[1], 9, '34.00', '10.000'],
+  ]);
+
+  const api = await setup(t);
+  api.pool.query = db.query;
+  const exported = await (await fetch(`${api.base}/api/export/training-relay-events?device_id=${device}&batch_id=${batch}`)).json();
+  assert.deepEqual(exported.map((row) => row.estimated_ml_calc), ['4.000', '7.000', null, '10.000']);
+  const [run] = await (await fetch(`${api.base}/api/devices/${device}/relay-runs?pump=pump_a`)).json();
+  assert.deepEqual([run.calibration_id, run.hst, run.estimated_ml_calc], [calibrations[1], 9, '10.000']);
 });
 
 test('health reports MQTT disconnection', async (t) => {

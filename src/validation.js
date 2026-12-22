@@ -50,11 +50,17 @@ export function relayIdentity(channel, pump) {
 
 export function command(body) {
   object(body, 'body');
-  const allowed = ['all_off', 'pump', 'channel', 'state', 'duration_ms'];
+  const allowed = ['all_off', 'pump', 'channel', 'state', 'duration_ms', 'source'];
   if (Object.keys(body).some((key) => !allowed.includes(key))) throw new InputError('Unknown command field');
+  // relay_state_logs.source is VARCHAR(32).
+  if ('source' in body && (typeof body.source !== 'string' || !/^[A-Z][A-Z0-9_]{0,31}$/.test(body.source))) {
+    throw new InputError('source must be 1-32 uppercase letters, digits, or underscores, starting with a letter');
+  }
   if (body.all_off === true) {
-    if (Object.keys(body).length !== 1) throw new InputError('all_off cannot be combined with other fields');
-    return { all_off: true };
+    if (Object.keys(body).some((key) => key !== 'all_off' && key !== 'source')) {
+      throw new InputError('all_off can only be combined with source');
+    }
+    return body;
   }
   if ('all_off' in body) throw new InputError('all_off must be true when provided');
   const hasPump = 'pump' in body;

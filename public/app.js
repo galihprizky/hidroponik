@@ -214,7 +214,7 @@ async function sendCommand(command, button) {
     const response = await fetch(`./api/devices/${encodeURIComponent(id)}/cmd/relay`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(command),
+      body: JSON.stringify({ ...command, source: 'MANUAL_WEB' }),
     });
     let data;
     try { data = await response.json(); } catch { data = null; }

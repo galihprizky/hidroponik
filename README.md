@@ -1,6 +1,62 @@
 # Backend hidroponik
 
-Backend Node.js 20+ dengan broker MQTT terintegrasi untuk telemetri dan kontrol manual ESP32 melalui PostgreSQL. Proyek menggunakan tabel dan view yang sudah ada; tidak membuat atau memodifikasi skema.
+Backend Node.js 20+ dengan broker MQTT terintegrasi untuk telemetri dan kontrol manual ESP32 melalui PostgreSQL. Proyek menggunakan tabel dan view yang sudah ada; backend tidak membuat atau memodifikasi skema saat berjalan.
+
+## Migrasi dataset training
+
+Jalankan berurutan dari folder backend dengan pemilik tabel (cadangkan database lebih dulu). Tiap file berjalan dalam satu transaksi dan aman diulang.
+
+```powershell
+$psql = "C:\Program Files\PostgreSQL\17\bin\psql.exe"
+& $psql -v ON_ERROR_STOP=1 -h localhost -U postgres -d DB_HIDROPONIK -f migrations\001_training_context.sql
+& $psql -v ON_ERROR_STOP=1 -h localhost -U postgres -d DB_HIDROPONIK -f migrations\002_relay_context_trigger.sql
+```
+
+- `001` menambahkan tabel batch, kalibrasi, dan anotasi, kolom konteks pada tabel log, view `v_training_relay_events`, serta kolom konteks di akhir `v_relay_run_history`.
+- `002` menambahkan trigger pada `relay_state_logs` yang mengisi kolom yang masih `NULL`: `batch_id` (batch aktif), `hst_at_event` (tanggal WIB dikurangi `planted_at`, minimal 0), `calibration_id`, `water_level_at_event`, dan `estimated_ml` (hanya `OFF` dengan `duration_ms`). Juga trigger pada `devices` yang mengisi `name` kosong dengan `device_id` agar upsert telemetri berhasil.
+
+### Data batch dan kalibrasi
+
+Isi **sebelum** mengumpulkan data: trigger hanya berlaku pada event baru, tanpa mengisi ulang event lama. Hanya satu batch boleh aktif per device. Ganti semua `<...>`; `ml_per_ms` adalah volume terukur (mL) dibagi durasi pompa (ms), satu baris per pompa.
+
+```sql
+INSERT INTO crop_batches (device_id, crop_name, planted_at)
+VALUES ('hydro_tower_01', '<TANAMAN>', '<YYYY-MM-DD>');
+
+INSERT INTO pump_calibrations (device_id, pump_key, ml_per_ms)
+VALUES ('hydro_tower_01', 'pump_a', <ML_PER_MS>);
+```
+
+### Verifikasi di psql
+
+Buka `psql -h localhost -U postgres`, lalu jalankan. Data uji dibatalkan oleh `ROLLBACK`.
+
+```sql
+\c "DB_HIDROPONIK"
+SELECT tgname, tgrelid::regclass FROM pg_trigger
+ WHERE tgname IN ('trg_relay_event_context', 'trg_devices_default_name');
+
+BEGIN;
+INSERT INTO devices (device_id) VALUES ('verify_tower');
+INSERT INTO crop_batches (device_id, crop_name, planted_at) VALUES ('verify_tower', 'uji', CURRENT_DATE - 9);
+INSERT INTO pump_calibrations (device_id, pump_key, ml_per_ms) VALUES ('verify_tower', 'pump_a', 0.002);
+INSERT INTO relay_state_logs (device_id, mode, channel, pump, action, is_active, duration_ms, water_level_ref)
+VALUES ('verify_tower', 'MANUAL', 1, 'pump_a', 'OFF', false, 5000, 35);
+SELECT batch_id, hst, duration_ms, ml_per_ms, estimated_ml_calc, water_level_cm
+  FROM v_training_relay_events WHERE device_id = 'verify_tower';
+-- Harapan: batch_id terisi, hst 9, estimated_ml_calc 10.000, water_level_cm 35.00
+ROLLBACK;
+
+-- Data asli setelah pompa dijalankan
+SELECT recorded_at, pump, action, batch_id, hst, duration_ms, estimated_ml_calc, water_level_cm
+  FROM v_training_relay_events WHERE device_id = 'hydro_tower_01' ORDER BY recorded_at DESC LIMIT 10;
+```
+
+Tes migrasi dilewati kecuali `TEST_DATABASE_URL` diisi. Gunakan database pengembangan: perubahan di-rollback, tetapi tabel terkunci selama tes berjalan.
+
+```powershell
+$env:TEST_DATABASE_URL = "postgresql://postgres:<PASSWORD>@localhost:5432/DB_HIDROPONIK"; npm test
+```
 
 ## Konfigurasi
 
@@ -42,7 +98,7 @@ Broker terintegrasi mendengarkan pada seluruh antarmuka IPv4 di port yang ditent
 
 Pada ESP32, atur `MQTT_HOST` ke alamat IPv4 komputer yang menjalankan backend, `MQTT_PORT` ke port yang sama, dan `MQTT_USER`/`MQTT_PASS` ke kredensial yang sama dengan `.env`. `localhost` pada ESP32 bukan komputer backend. Pastikan keduanya berada pada jaringan yang saling terhubung dan firewall mengizinkan koneksi masuk ke port broker. Broker mendukung MQTT 3.1/3.1.1 dan menggunakan penyimpanan dalam memori: retained messages dan sesi tidak bertahan setelah backend dimulai ulang.
 
-Skema diharapkan menggunakan nilai teks `devices.device_id` pada kolom `device_id` tabel log dan view. Upsert telemetri memasukkan hanya `device_id`, `is_online`, dan `last_seen_at`; kolom `id` harus dibuat otomatis dan kolom perangkat lain harus nullable atau memiliki default agar upsert dapat berjalan. View `v_relay_run_history` harus memiliki kolom `device_id` dan `pump`. Kolom `recorded_at` log diisi waktu server database. Filter tanggal bersifat inklusif. Telemetri dan log relay diurutkan berdasarkan `recorded_at` menurun; urutan relay runs mengikuti hasil view dan tidak dijamin karena struktur tanggal view tidak ditentukan.
+Skema diharapkan menggunakan nilai teks `devices.device_id` pada kolom `device_id` tabel log dan view. Upsert telemetri memasukkan hanya `device_id`, `is_online`, dan `last_seen_at`; kolom `id` harus dibuat otomatis dan kolom perangkat lain harus nullable atau memiliki default agar upsert dapat berjalan (`name` ditangani trigger dari migrasi `002`). View `v_relay_run_history` harus memiliki kolom `device_id` dan `pump`. Kolom `recorded_at` log diisi waktu server database. Filter tanggal bersifat inklusif. Telemetri dan log relay diurutkan berdasarkan `recorded_at` menurun; urutan relay runs mengikuti hasil view dan tidak dijamin karena struktur tanggal view tidak ditentukan.
 
 ## API
 
@@ -56,6 +112,9 @@ Semua respons berhasil berupa JSON. Kesalahan validasi menghasilkan `400`, peran
 | GET | `/api/devices/:deviceId/relay-logs` | `limit`, `pump`, `action`, `from`, `to` |
 | GET | `/api/devices/:deviceId/relay-runs` | `limit`, `pump` |
 | POST | `/api/devices/:deviceId/cmd/relay` | JSON perintah di bawah |
+| GET | `/api/export/training-relay-events` | `format` (`json` default atau `csv`), `device_id`, `batch_id`, `from`, `to` |
+
+Ekspor membaca `v_training_relay_events` (semua filter opsional), diurutkan dari yang terlama, dan diunduh sebagai file. Lebih dari 100000 baris ditolak dengan `400` agar dataset tidak terpotong diam-diam; persempit filter. Sebelum migrasi dijalankan endpoint ini menghasilkan `503`. Kolom `NUMERIC` dan `BIGINT` berupa string pada JSON; `recorded_at` memakai UTC.
 
 `limit` default 100, maksimum 1000. `from` dan `to` menggunakan ISO 8601 lengkap dengan zona waktu, misalnya `2026-01-01T00:00:00Z` (encode `+` dalam URL). `deviceId` hanya boleh berisi huruf ASCII, angka, `_`, dan `-` (maksimum 128 karakter). Nilai `pump`: `pump_a`, `pump_b`, `ph_up`, `ph_down`, `pump_water`. Nilai `action`: `ON`, `OFF`, `BLOCKED`.
 
@@ -72,6 +131,8 @@ Contoh body perintah:
 ```json
 {"all_off":true}
 ```
+
+`source` opsional (1–32 karakter `A-Z`, `0-9`, `_`, diawali huruf; misalnya `MANUAL_WEB` atau `AUTO`), boleh disertakan juga pada `all_off`, dan diteruskan ke perangkat tanpa perubahan. Dashboard mengirim `MANUAL_WEB`; backend tidak mengisi default. Backend tidak menulis perintah ke `relay_state_logs`: kolom `source` di sana berasal dari event perangkat, sehingga firmware harus menyalin `source` perintah ke event agar nilainya sama.
 
 Gunakan tepat satu dari `pump` atau `channel` (1–5); `state` boolean wajib. `duration_ms` opsional untuk `state: true`, berupa integer 0–4294967295 atau string angka yang dapat dikonversi menjadi integer dalam rentang tersebut. Nilainya diterbitkan sebagai angka tanpa perubahan; `null` dan string kosong ditolak. Firmware menentukan durasi default jika tidak disediakan; `0` dapat berarti tanpa batas otomatis. Backend tidak menjadwalkan perintah OFF setelah ON. Respons `202` hanya berarti pesan QoS 0 dikirim ke client MQTT, **bukan** konfirmasi perangkat menerima atau menjalankan perintah. Periksa event dan status perangkat untuk mengetahui hasilnya.
 
