@@ -48,6 +48,47 @@ export function relayIdentity(channel, pump) {
   }
 }
 
+export function batchStart(body) {
+  object(body, 'body');
+  if (Object.keys(body).some((key) => !['device_id', 'batch_code', 'notes'].includes(key))) {
+    throw new InputError('Unknown batch field');
+  }
+  if (typeof body.device_id !== 'string' || !deviceIdPattern.test(body.device_id)) throw new InputError('Invalid device_id');
+  const code = typeof body.batch_code === 'string' ? body.batch_code.trim() : '';
+  if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(code)) {
+    throw new InputError('batch_code must be 1-64 letters, digits, "_", ".", or "-", starting with a letter or digit');
+  }
+  return { device_id: body.device_id, batch_code: code, notes: optionalText(body.notes, 'notes')?.trim() || null };
+}
+
+export function deviceQuery(query) {
+  const { device_id: deviceId, ...rest } = query;
+  if (Object.keys(rest).length || typeof deviceId !== 'string' || !deviceIdPattern.test(deviceId)) {
+    throw new InputError('Provide exactly one valid device_id query parameter');
+  }
+  return deviceId;
+}
+
+export function calibrationRevision(body) {
+  object(body, 'body');
+  if (Object.keys(body).some((key) => !['device_id', 'pump', 'ml_per_ms', 'method', 'notes'].includes(key))) {
+    throw new InputError('Unknown calibration field');
+  }
+  if (typeof body.device_id !== 'string' || !deviceIdPattern.test(body.device_id)) throw new InputError('Invalid device_id');
+  if (!pumps.includes(body.pump)) throw new InputError('Invalid pump');
+  // The column is NUMERIC(12,6); 1 mL/ms (60 L/min) is far above any pump on this tower.
+  if (typeof body.ml_per_ms !== 'number' || !(body.ml_per_ms >= 0.000001 && body.ml_per_ms <= 1)) {
+    throw new InputError('ml_per_ms must be a number between 0.000001 and 1');
+  }
+  return {
+    device_id: body.device_id,
+    pump: body.pump,
+    ml_per_ms: body.ml_per_ms,
+    method: optionalText(body.method, 'method')?.trim() || null,
+    notes: optionalText(body.notes, 'notes')?.trim() || null,
+  };
+}
+
 export function command(body) {
   object(body, 'body');
   const allowed = ['all_off', 'pump', 'channel', 'state', 'duration_ms', 'source'];

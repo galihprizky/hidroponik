@@ -2,6 +2,16 @@
 BEGIN;
 SET LOCAL lock_timeout = '5s';
 
+-- View di file ini lebih lama daripada versi 003 yang memiliki kolom tambahan.
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM information_schema.columns
+              WHERE table_schema = current_schema() AND table_name = 'crop_batches' AND column_name = 'batch_code') THEN
+    RAISE EXCEPTION '003 sudah diterapkan; 001 tidak perlu dijalankan lagi';
+  END IF;
+END;
+$$;
+
 CREATE TABLE IF NOT EXISTS crop_batches (
   batch_id        BIGSERIAL PRIMARY KEY,
   device_id       TEXT NOT NULL REFERENCES devices(device_id),

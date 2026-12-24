@@ -153,21 +153,20 @@ test('migrations let ingest store devices and relay context that the API returns
     await client.end();
   });
   const migrations = [];
-  for (const file of ['001_training_context.sql', '002_relay_context_trigger.sql']) {
+  for (const file of ['001_training_context.sql', '002_relay_context_trigger.sql', '003_batch_lifecycle.sql', '004_calibration_revisions.sql']) {
     const sql = await readFile(new URL(`../migrations/${file}`, import.meta.url), 'utf8');
     migrations.push(sql.replace(/^(BEGIN|COMMIT);\s*$/gm, ''));
-    assert.doesNotMatch(migrations.at(-1), /COMMIT/);
+    assert.doesNotMatch(migrations.at(-1), /^COMMIT/m);
   }
   await client.query('BEGIN');
-  for (const sql of [...migrations, migrations[1]]) await client.query(sql);
+  for (const sql of [...migrations, ...migrations.slice(1)]) await client.query(sql);
 
   const savepoints = { BEGIN: 'SAVEPOINT ingest', COMMIT: 'RELEASE SAVEPOINT ingest', ROLLBACK: 'ROLLBACK TO SAVEPOINT ingest' };
   const db = {
     query: (text, values) => client.query(text, values),
     connect: async () => ({ query: (text, values) => client.query(savepoints[text] ?? text, values), release() {} }),
   };
-  const device = 'migration_test_tower';
-  const send = (kind, data) => ingest(db, `hydroponic/${device}/${kind}`, Buffer.from(JSON.stringify(data)));
+  const device = 'migration_test_tower';  const send = (kind, data) => ingest(db, `hydroponic/${device}/${kind}`, Buffer.from(JSON.stringify(data)));
   const deviceName = async () => (await client.query('SELECT name FROM devices WHERE device_id = $1', [device])).rows[0].name;
 
   await send('telemetry', { mode: 'MANUAL', relays: { pump_a: false } });
@@ -182,16 +181,16 @@ test('migrations let ingest store devices and relay context that the API returns
     [device],
   )).rows[0].batch_id;
   const calibrations = (await client.query(
-    `INSERT INTO pump_calibrations (device_id, pump_key, ml_per_ms, effective_from) VALUES
-     ($1, 'pump_a', 0.001, '2000-01-01'), ($1, 'pump_a', 0.002, '2001-01-01'),
-     ($1, 'pump_a', 0.009, '2999-01-01'), ($1, 'pump_b', 0.004, '2999-01-01')
+    `INSERT INTO pump_calibrations (device_id, pump_key, ml_per_ms, effective_from, is_active) VALUES
+     ($1, 'pump_a', 0.001, '2000-01-01', FALSE), ($1, 'pump_a', 0.002, '2001-01-01', TRUE),
+     ($1, 'pump_a', 0.009, '2999-01-01', FALSE), ($1, 'pump_b', 0.004, '2999-01-01', TRUE)
      RETURNING calibration_id`,
     [device],
   )).rows.map((row) => row.calibration_id);
 
-  const base = { mode: 'MANUAL', channel: 1, pump: 'pump_a', source: 'MANUAL_MQTT' };
-  await send('event', { ...base, action: 'ON', water_before: 35 });
-  await send('event', { ...base, action: 'OFF', duration_ms: 5000, water_after: 34 });
+  const base = { mode: 'MANUAL', channel: 1, pump: 'pump_a', source: 'MANUAL_MQTT', boot_id: 'AB12CD34-1234' };
+  await send('event', { ...base, action: 'ON', reason: 'MQTT_MANUAL_ON', seq: 1, water_before: 35 });
+  await send('event', { ...base, action: 'OFF', reason: 'MANUAL_DURATION_FINISHED', seq: 2, duration_ms: 5000, water_after: 34 });
   // Before planting and before any calibration took effect; then explicit values.
   await client.query(
     `INSERT INTO relay_state_logs (device_id, mode, channel, pump, action, is_active, duration_ms, recorded_at, calibration_id, estimated_ml) VALUES
@@ -217,6 +216,151 @@ test('migrations let ingest store devices and relay context that the API returns
   assert.deepEqual(exported.map((row) => row.estimated_ml_calc), ['4.000', '7.000', null, '10.000']);
   const [run] = await (await fetch(`${api.base}/api/devices/${device}/relay-runs?pump=pump_a`)).json();
   assert.deepEqual([run.calibration_id, run.hst, run.estimated_ml_calc], [calibrations[1], 9, '10.000']);
+  assert.deepEqual(
+    [run.batch_id, run.duration_ms, run.boot_id, run.seq, run.reason, run.start_seq, run.start_reason],
+    [batch, '5000', 'AB12CD34-1234', '2', 'MANUAL_DURATION_FINISHED', '1', 'MQTT_MANUAL_ON'],
+  );
+  const columns = ['batch_id', 'hst', 'calibration_id', 'boot_id', 'seq', 'reason', 'duration_ms', 'estimated_ml_calc'];
+  const off = exported.at(-1);
+  assert.deepEqual(columns.map((column) => off[column]),
+    [batch, 9, calibrations[1], 'AB12CD34-1234', '2', 'MANUAL_DURATION_FINISHED', '5000', '10.000']);
+  assert.equal(exported.at(-2).estimated_ml_calc, null, 'ON rows carry no dose estimate');
+  const csv = await (await fetch(`${api.base}/api/export/training-relay-events?format=csv&device_id=${device}&batch_id=${batch}`)).text();
+  const [header, ...lines] = csv.trim().split('\r\n').map((line) => line.split(','));
+  assert.deepEqual(columns.map((column) => lines.at(-1)[header.indexOf(column)]),
+    [String(batch), '9', String(calibrations[1]), 'AB12CD34-1234', '2', 'MANUAL_DURATION_FINISHED', '5000', '10.000']);
+
+  api.pool.connect = db.connect;
+  const post = async (path, body, type = 'application/json') => {
+    const response = await fetch(`${api.base}/api/batches/${path}`, {
+      method: 'POST', headers: { 'content-type': type }, body: JSON.stringify(body),
+    });
+    return [response.status, await response.json()];
+  };
+  const activeIds = async () => (await (await fetch(`${api.base}/api/batches?device_id=${device}`)).json())
+    .filter((item) => item.is_active).map((item) => item.batch_id);
+  const latestEventBatch = async () => (await client.query(
+    'SELECT batch_id FROM v_training_relay_events WHERE device_id = $1 ORDER BY id DESC LIMIT 1', [device],
+  )).rows[0].batch_id;
+  const dose = () => send('event', { ...base, action: 'OFF', duration_ms: 1000 });
+
+  const [startStatus, started] = await post('start', { device_id: device, batch_code: 'B-2', notes: ' second ' });
+  assert.equal(startStatus, 201);
+  assert.deepEqual([started.ended.batch_id, started.batch.notes], [batch, 'second']);
+  assert.ok(started.ended.ended_at);
+  assert.deepEqual(await activeIds(), [started.batch.batch_id]);
+  await dose();
+  assert.equal(await latestEventBatch(), started.batch.batch_id);
+
+  // A rejected start must roll back the deactivation of the current batch.
+  assert.equal((await post('start', { device_id: device, batch_code: 'B-2' }))[0], 409);
+  assert.deepEqual(await activeIds(), [started.batch.batch_id]);
+  assert.equal((await post('start', { device_id: 'unknown_tower', batch_code: 'B-3' }))[0], 404);
+  assert.equal((await post(`${batch}/end`, {}))[0], 409);
+  assert.equal((await post(`${started.batch.batch_id}/end`, {}, 'text/plain'))[0], 400);
+
+  const [endStatus, ended] = await post(`${started.batch.batch_id}/end`, {});
+  assert.equal(endStatus, 200);
+  assert.deepEqual(ended.summary, [{ pump: 'pump_a', runs: 1, duration_ms: '1000', estimated_ml: '2.000' }]);
+  assert.deepEqual(await activeIds(), []);
+  assert.match((await post(`${started.batch.batch_id}/end`, {}))[1].error, /no active batch/);
+  const notes = await client.query(
+    "SELECT count(*)::int AS n FROM system_annotations WHERE device_id = $1 AND event_type = 'BATCH_END'", [device],
+  );
+  assert.equal(notes.rows[0].n, 2);
+
+  await dose();
+  assert.equal(await latestEventBatch(), null);
+  await post('start', { device_id: device, batch_code: 'B-4' });
+  assert.equal(await latestEventBatch(), null, 'events between batches must not move into the next batch');
+  assert.equal((await client.query('SELECT name FROM devices WHERE device_id = $1', [device])).rows[0].name, 'Tower');
+
+  const snapshot = async () => (await client.query(
+    'SELECT id, calibration_id, estimated_ml_calc FROM v_training_relay_events WHERE device_id = $1 ORDER BY id', [device],
+  )).rows;
+  const eventsBefore = await snapshot();
+  const runsBefore = await (await fetch(`${api.base}/api/devices/${device}/relay-runs`)).json();
+  const revise = async (body) => {
+    const response = await fetch(`${api.base}/api/calibrations`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+    });
+    return [response.status, await response.json()];
+  };
+  const [status, saved] = await revise({ device_id: device, pump: 'pump_a', ml_per_ms: 0.005, method: 'Timbangan' });
+  assert.equal(status, 201);
+  assert.deepEqual([saved.calibration.is_active, saved.previous.is_active, saved.previous.calibration_id],
+    [true, false, calibrations[1]]);
+  assert.equal(saved.previous.effective_to, saved.calibration.effective_from);
+  assert.equal((await revise({ device_id: 'unknown_tower', pump: 'pump_a', ml_per_ms: 0.005 }))[0], 404);
+  const overview = await (await fetch(`${api.base}/api/calibrations?device_id=${device}`)).json();
+  assert.deepEqual(overview.map((item) => [item.pump, item.channel]),
+    [['pump_a', 1], ['pump_b', 2], ['ph_up', 3], ['ph_down', 4], ['pump_water', 5]]);
+  assert.equal(overview[0].active.calibration_id, saved.calibration.calibration_id);
+  assert.equal(overview[0].history.length, 4);
+  assert.equal(overview[0].history.filter((item) => item.is_active).length, 1);
+  assert.equal(overview[0].history.find((item) => item.calibration_id === calibrations[1]).ml_per_ms, '0.002000');
+
+  assert.deepEqual(await snapshot(), eventsBefore);
+  assert.deepEqual(await (await fetch(`${api.base}/api/devices/${device}/relay-runs`)).json(), runsBefore);
+  // NOW() is frozen inside this test transaction, so the later event is stamped explicitly.
+  await client.query(
+    `INSERT INTO relay_state_logs (device_id, mode, channel, pump, action, is_active, duration_ms, recorded_at)
+     VALUES ($1, 'MANUAL', 1, 'pump_a', 'OFF', false, 1000, clock_timestamp())`, [device],
+  );
+  const latest = (await snapshot()).at(-1);
+  assert.deepEqual([latest.calibration_id, latest.estimated_ml_calc], [saved.calibration.calibration_id, '5.000']);
+
+  for (const sql of [
+    'UPDATE pump_calibrations SET ml_per_ms = 0.5 WHERE device_id = $1',
+    'UPDATE pump_calibrations SET is_active = TRUE WHERE device_id = $1 AND NOT is_active',
+    'DELETE FROM pump_calibrations WHERE device_id = $1',
+  ]) {
+    await client.query('SAVEPOINT audit');
+    await assert.rejects(client.query(sql, [device]), /append-only/, sql);
+    await client.query('ROLLBACK TO SAVEPOINT audit');
+  }
+});
+
+test('validates calibration revisions before opening a transaction', async (t) => {
+  const { base, pool, queries } = await setup(t);
+  pool.connect = async () => assert.fail('no transaction expected');
+  const valid = { device_id: 'hydro_tower_01', pump: 'pump_a', ml_per_ms: 0.002 };
+  for (const change of [{ pump: 'pump_c' }, { ml_per_ms: 0 }, { ml_per_ms: -1 }, { ml_per_ms: 1.5 },
+    { ml_per_ms: '0.002' }, { ml_per_ms: null }, { device_id: 'a b' }, { notes: 1 }, { is_active: false }]) {
+    const response = await fetch(`${base}/api/calibrations`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...valid, ...change }),
+    });
+    assert.equal(response.status, 400, JSON.stringify(change));
+  }
+  assert.equal(queries.length, 0);
+});
+
+test('validates batch requests and rolls back a failed transaction', async (t) => {
+  const { base, pool } = await setup(t);
+  const statements = [];
+  let released = 0;
+  pool.connect = async () => ({
+    async query(text) {
+      statements.push(text.trim().split(/\s+/)[0]);
+      if (text.startsWith('INSERT')) throw new Error('disk full');
+      return { rows: [], rowCount: 1 };
+    },
+    release() { released++; },
+  });
+  const start = (body) => fetch(`${base}/api/batches/start`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+  });
+  for (const body of [{}, { device_id: 'hydro_tower_01' }, { device_id: 'hydro_tower_01', batch_code: '  ' },
+    { device_id: 'hydro_tower_01', batch_code: 'a b' }, { device_id: 'hydro_tower_01', batch_code: 'A', name: 'x' },
+    { device_id: 'hydro_tower_01', batch_code: 'A', notes: 1 }]) {
+    assert.equal((await start(body)).status, 400, JSON.stringify(body));
+  }
+  assert.equal((await fetch(`${base}/api/batches`)).status, 400);
+  assert.deepEqual(statements, []);
+  t.mock.method(console, 'error', () => {});
+  assert.equal((await start({ device_id: 'hydro_tower_01', batch_code: 'A' })).status, 500);
+  assert.deepEqual(statements, ['BEGIN', 'SELECT', 'UPDATE', 'INSERT', 'ROLLBACK']);
+  assert.equal(released, 1);
 });
 
 test('health reports MQTT disconnection', async (t) => {
@@ -287,7 +431,7 @@ test('dashboard resolves assets and API requests within its deployment path', as
       createTextNode(text) { return text; },
     };
     const context = {
-      document, AbortController, setTimeout, clearTimeout,
+      document, AbortController, URLSearchParams, setTimeout, clearTimeout,
       setInterval() {}, clearInterval() {},
       fetch: async (path, options = {}) => {
         calls.push({ url: new URL(path, page), method: options.method ?? 'GET' });
@@ -297,10 +441,13 @@ test('dashboard resolves assets and API requests within its deployment path', as
     runInNewContext(script, context);
     await new Promise((resolve) => setImmediate(resolve));
     await runInNewContext("sendCommand({ all_off: true }, {})", context);
-    assert.deepEqual(calls.slice(0, 4).map(({ url, method }) => [method, url.pathname + url.search]), [
+    assert.deepEqual(calls.slice(0, 7).map(({ url, method }) => [method, url.pathname + url.search]), [
       ['GET', `${prefix}api/devices`],
       ['GET', `${prefix}api/devices/hydro_tower_01/telemetry?limit=100`],
       ['GET', `${prefix}api/devices/hydro_tower_01/relay-logs?limit=10`],
+      ['GET', `${prefix}api/devices/hydro_tower_01/relay-runs?limit=10`],
+      ['GET', `${prefix}api/batches?device_id=hydro_tower_01`],
+      ['GET', `${prefix}api/calibrations?device_id=hydro_tower_01`],
       ['POST', `${prefix}api/devices/hydro_tower_01/cmd/relay`],
     ]);
   }
@@ -320,6 +467,7 @@ test('dashboard displays telemetry for the selected device and handles empty or 
       replaceChildren(...children) { this.children = children; },
       append(...children) { this.children.push(...children); },
       focus() { this.focused = true; },
+      reset() {},
       querySelector() { return element(); },
       querySelectorAll() { return [element(), element()]; },
     };
@@ -339,7 +487,7 @@ test('dashboard displays telemetry for the selected device and handles empty or 
   let failTelemetry = false;
   const calls = [];
   const context = {
-    document, AbortController, setTimeout, clearTimeout,
+    document, AbortController, URLSearchParams, setTimeout, clearTimeout,
     setInterval() {}, clearInterval() {},
     Option: function (label, value) { this.value = value; },
     fetch: async (path) => {

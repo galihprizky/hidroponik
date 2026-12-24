@@ -88,19 +88,32 @@ async function event(pool, deviceId, payload) {
     return data[`${field}_${suffix}`];
   };
   const water = reference('water') ?? reference('water_level');
-  const result = await pool.query(
+  const values = [deviceId, mode(data), data.channel, data.pump, data.action, isActive,
+    optionalText(data.source, 'source'), optionalText(data.reason, 'reason'), duration,
+    sensor(reference('ph'), 'ph_ref'),
+    sensor(reference('ppm'), 'ppm_ref'),
+    sensor(reference('water_temp'), 'water_temp_ref'),
+    sensor(water, 'water_level_ref')];
+  // Optional context: an invalid value is stored as NULL so the event itself is never lost.
+  const bootId = typeof data.boot_id === 'string' && /^[\x20-\x7E]{1,64}$/.test(data.boot_id) ? data.boot_id : null;
+  const seq = Number.isSafeInteger(data.seq) && data.seq >= 0 ? data.seq : null;
+  const insert = (context) => pool.query(
     `INSERT INTO relay_state_logs
-     (device_id, mode, channel, pump, action, is_active, source, reason, duration_ms, ph_ref, ppm_ref, water_temp_ref, water_level_ref, recorded_at)
+     (device_id, mode, channel, pump, action, is_active, source, reason, duration_ms, ph_ref, ppm_ref, water_temp_ref, water_level_ref, recorded_at${context.length ? ', boot_id, seq' : ''})
      SELECT $1::text, $2::text, $3::integer, $4::text, $5::text, $6::boolean,
-            $7::text, $8::text, $9::bigint, $10::numeric, $11::numeric, $12::numeric, $13::numeric, NOW()
+            $7::text, $8::text, $9::bigint, $10::numeric, $11::numeric, $12::numeric, $13::numeric, NOW()${context.length ? ', $14::text, $15::bigint' : ''}
      WHERE EXISTS (SELECT 1 FROM devices WHERE device_id = $1::text)`,
-    [deviceId, mode(data), data.channel, data.pump, data.action, isActive,
-      optionalText(data.source, 'source'), optionalText(data.reason, 'reason'), duration,
-      sensor(reference('ph'), 'ph_ref'),
-      sensor(reference('ppm'), 'ppm_ref'),
-      sensor(reference('water_temp'), 'water_temp_ref'),
-      sensor(water, 'water_level_ref')],
+    [...values, ...context],
   );
+  let result;
+  try {
+    result = await insert(bootId === null && seq === null ? [] : [bootId, seq]);
+  } catch (error) {
+    // 42703: the boot_id/seq columns do not exist until migration 001 has run.
+    if (error.code !== '42703' || (bootId === null && seq === null)) throw error;
+    console.warn('[MQTT] boot_id/seq not stored; run migrations/001_training_context.sql');
+    result = await insert([]);
+  }
   if (result.rowCount !== 1) throw new InputError(`Device ${deviceId} is not registered`);
 }
 

@@ -4,27 +4,73 @@ Backend Node.js 20+ dengan broker MQTT terintegrasi untuk telemetri dan kontrol 
 
 ## Migrasi dataset training
 
-Jalankan berurutan dari folder backend dengan pemilik tabel (cadangkan database lebih dulu). Tiap file berjalan dalam satu transaksi dan aman diulang.
+Jalankan berurutan dari folder backend dengan pemilik tabel (cadangkan database lebih dulu). Tiap file berjalan dalam satu transaksi. `002`, `003`, dan `004` aman diulang; `001` ditolak tanpa perubahan setelah `003` diterapkan.
 
 ```powershell
 $psql = "C:\Program Files\PostgreSQL\17\bin\psql.exe"
 & $psql -v ON_ERROR_STOP=1 -h localhost -U postgres -d DB_HIDROPONIK -f migrations\001_training_context.sql
 & $psql -v ON_ERROR_STOP=1 -h localhost -U postgres -d DB_HIDROPONIK -f migrations\002_relay_context_trigger.sql
+& $psql -v ON_ERROR_STOP=1 -h localhost -U postgres -d DB_HIDROPONIK -f migrations\003_batch_lifecycle.sql
+& $psql -v ON_ERROR_STOP=1 -h localhost -U postgres -d DB_HIDROPONIK -f migrations\004_calibration_revisions.sql
 ```
 
 - `001` menambahkan tabel batch, kalibrasi, dan anotasi, kolom konteks pada tabel log, view `v_training_relay_events`, serta kolom konteks di akhir `v_relay_run_history`.
 - `002` menambahkan trigger pada `relay_state_logs` yang mengisi kolom yang masih `NULL`: `batch_id` (batch aktif), `hst_at_event` (tanggal WIB dikurangi `planted_at`, minimal 0), `calibration_id`, `water_level_at_event`, dan `estimated_ml` (hanya `OFF` dengan `duration_ms`). Juga trigger pada `devices` yang mengisi `name` kosong dengan `device_id` agar upsert telemetri berhasil.
+- `003` menambahkan `batch_code`, `started_at`, dan `ended_at` pada `crop_batches` (batch lama mendapat kode `BATCH-<id>`), serta membuat kedua view hanya memakai `batch_id` yang tersimpan pada event. Event tanpa batch tetap `NULL`. Ekspor mendapat kolom `calibration_id`; `estimated_ml_calc` hanya terisi pada baris `OFF`; HST tidak pernah negatif dan memakai tanggal WIB. `/relay-runs` mendapat `reason`, `boot_id`, `seq` (dari event `OFF`) serta `start_reason`, `start_seq` (dari event `ON`).
 
-### Data batch dan kalibrasi
+Ingest menyimpan `boot_id` (1–64 karakter ASCII) dan `seq` (integer ≥ 0) dari event relay; nilai tidak valid menjadi `NULL`. Sebelum `001` dijalankan, event tetap disimpan tanpa kedua nilai itu. Telemetri belum menyimpannya.
 
-Isi **sebelum** mengumpulkan data: trigger hanya berlaku pada event baru, tanpa mengisi ulang event lama. Hanya satu batch boleh aktif per device. Ganti semua `<...>`; `ml_per_ms` adalah volume terukur (mL) dibagi durasi pompa (ms), satu baris per pompa.
+### Siklus batch
+
+Gunakan panel **Siklus batch** di dashboard atau API berikut. Memulai batch otomatis mengakhiri batch aktif sebelumnya dalam satu transaksi; mengakhiri batch mengisi `ended_at` dan mencatat `BATCH_END` di `system_annotations`. Batch yang sudah diakhiri tidak dapat diaktifkan lagi. `planted_at` diisi tanggal mulai (WIB) dan `crop_name` sama dengan `batch_code`; ubah lewat SQL bila tanggal tanam berbeda (hanya berlaku untuk HST event berikutnya). Matikan semua pompa sebelum berpindah batch, karena event `ON` dan `OFF` dicatat pada batch yang aktif saat masing-masing event tiba.
+
+| Metode | Endpoint | Isi | Hasil |
+| --- | --- | --- | --- |
+| GET | `/api/batches?device_id=hydro_tower_01` | - | Daftar batch; `is_active` menandai batch aktif |
+| POST | `/api/batches/start` | `device_id`, `batch_code`, `notes` (opsional, maks. 255) | `201` `{batch, ended}`; `404` device; `409` kode sudah dipakai |
+| POST | `/api/batches/:id/end` | `{}` dengan `Content-Type: application/json` | `200` `{batch, summary}`; `404` batch; `409` bukan batch aktif |
+
+`batch_code` 1–64 karakter huruf, angka, `_`, `.`, atau `-` (diawali huruf/angka), unik per device. Sebelum migrasi, endpoint batch menghasilkan `503`. Sama seperti endpoint kontrol, tidak ada autentikasi.
+
+```powershell
+'{"device_id":"hydro_tower_01","batch_code":"SELADA-2027-01"}' | curl.exe -X POST http://localhost:3030/api/batches/start -H "Content-Type: application/json" --data-binary "@-"
+curl.exe "http://localhost:3030/api/batches?device_id=hydro_tower_01"
+'{}' | curl.exe -X POST http://localhost:3030/api/batches/<BATCH_ID>/end -H "Content-Type: application/json" --data-binary "@-"
+```
+
+Periksa di `psql` (`\c "DB_HIDROPONIK"`): `aktif` harus 1 selama ada batch berjalan (0 setelah diakhiri), dan event baru harus menunjuk ke batch aktif.
 
 ```sql
-INSERT INTO crop_batches (device_id, crop_name, planted_at)
-VALUES ('hydro_tower_01', '<TANAMAN>', '<YYYY-MM-DD>');
+SELECT device_id, count(*) FILTER (WHERE is_active) AS aktif FROM crop_batches GROUP BY device_id;
+SELECT r.recorded_at, r.pump, r.action, b.batch_code, b.is_active
+  FROM relay_state_logs r LEFT JOIN crop_batches b USING (batch_id)
+ WHERE r.device_id = 'hydro_tower_01' ORDER BY r.recorded_at DESC LIMIT 5;
+```
 
-INSERT INTO pump_calibrations (device_id, pump_key, ml_per_ms)
-VALUES ('hydro_tower_01', 'pump_a', <ML_PER_MS>);
+### Kalibrasi pompa
+
+`004` menambahkan `method`, `is_active`, dan `effective_to` pada `pump_calibrations`, menjamin satu revisi aktif per pompa, dan menolak `DELETE` atau perubahan nilai kalibrasi (append-only). Gunakan panel **Kalibrasi pompa** di dashboard atau API:
+
+| Metode | Endpoint | Isi | Hasil |
+| --- | --- | --- | --- |
+| GET | `/api/calibrations?device_id=hydro_tower_01` | - | 5 pompa: `{pump, channel, active, history}`, riwayat terbaru lebih dulu |
+| POST | `/api/calibrations` | `device_id`, `pump`, `ml_per_ms`, `method` dan `notes` (opsional, maks. 255) | `201` `{calibration, previous}`; `404` device |
+
+`ml_per_ms` berupa angka 0.000001–1: volume terukur (mL) dibagi durasi pompa (ms), misalnya 10 mL dalam 5000 ms = `0.002`. Sebelum migrasi endpoint menghasilkan `503`. Tidak ada autentikasi.
+
+```powershell
+'{"device_id":"hydro_tower_01","pump":"pump_a","ml_per_ms":0.0021,"method":"Gelas ukur","notes":"rata-rata 3x 5000 ms"}' | curl.exe -X POST http://localhost:3030/api/calibrations -H "Content-Type: application/json" --data-binary "@-"
+curl.exe "http://localhost:3030/api/calibrations?device_id=hydro_tower_01"
+```
+
+Isi kalibrasi **sebelum** mengumpulkan data. Tiap event menyimpan `calibration_id` yang berlaku saat tiba (dan `estimated_ml` pada baris `OFF`), sehingga revisi baru tidak mengubah data lama; event tanpa kalibrasi tetap `NULL`. Cek histori di `psql`:
+
+```sql
+SELECT calibration_id, pump_key, ml_per_ms, is_active, effective_from, effective_to, method, notes
+  FROM pump_calibrations WHERE device_id = 'hydro_tower_01' ORDER BY pump_key, effective_from DESC;
+SELECT r.recorded_at, r.pump, r.calibration_id, c.ml_per_ms, r.duration_ms, r.estimated_ml
+  FROM relay_state_logs r JOIN pump_calibrations c USING (calibration_id)
+ WHERE r.action = 'OFF' ORDER BY r.recorded_at DESC LIMIT 10;
 ```
 
 ### Verifikasi di psql
@@ -69,7 +115,7 @@ $env:TEST_DATABASE_URL = "postgresql://postgres:<PASSWORD>@localhost:5432/DB_HID
 
 Buka `http://localhost:3030` (atau port `PORT` yang dikonfigurasi) setelah backend berjalan. Dashboard memilih `hydro_tower_01` secara default; perangkat lain yang terdaftar dapat dipilih. Data diperbarui setiap 3 detik dan dapat dijeda. Status dan sensor berasal dari telemetri terakhir, bukan konfirmasi langsung perangkat; jika data gagal dimuat atau belum tersedia, status ditampilkan sebagai tidak diketahui.
 
-Pada bagian riwayat perangkat, tabel **Aktivitas terakhir** menampilkan 10 log relay terbaru dan tabel **Log telemetri** menampilkan 100 catatan telemetri terbaru dari database untuk perangkat yang dipilih. Tabel mengikuti pengaturan pembaruan dashboard; geser horizontal untuk melihat semua kolom pada layar sempit.
+Pada bagian riwayat perangkat, tabel **Aktivitas terakhir** menampilkan 10 log relay terbaru, **Riwayat durasi pompa** menampilkan 10 siklus ON–OFF terbaru, dan tabel **Log telemetri** menampilkan 100 catatan telemetri terbaru dari database untuk perangkat yang dipilih. Panel **Siklus batch** menampilkan batch aktif, tombol Mulai/Akhiri Batch, serta unduhan dataset CSV/JSON per batch. Panel **Kalibrasi pompa** menampilkan nilai aktif, form revisi, dan riwayatnya. Tabel mengikuti pengaturan pembaruan dashboard; geser horizontal untuk melihat semua kolom pada layar sempit.
 
 File dashboard dikirim dengan `Cache-Control: no-cache` agar browser memeriksa versi terbaru. Saat mengubah JavaScript atau CSS, perbarui parameter `v` pada referensi aset di `public/index.html`; pastikan reverse proxy tidak mengabaikan query string atau menimpa kebijakan cache.
 
@@ -98,7 +144,7 @@ Broker terintegrasi mendengarkan pada seluruh antarmuka IPv4 di port yang ditent
 
 Pada ESP32, atur `MQTT_HOST` ke alamat IPv4 komputer yang menjalankan backend, `MQTT_PORT` ke port yang sama, dan `MQTT_USER`/`MQTT_PASS` ke kredensial yang sama dengan `.env`. `localhost` pada ESP32 bukan komputer backend. Pastikan keduanya berada pada jaringan yang saling terhubung dan firewall mengizinkan koneksi masuk ke port broker. Broker mendukung MQTT 3.1/3.1.1 dan menggunakan penyimpanan dalam memori: retained messages dan sesi tidak bertahan setelah backend dimulai ulang.
 
-Skema diharapkan menggunakan nilai teks `devices.device_id` pada kolom `device_id` tabel log dan view. Upsert telemetri memasukkan hanya `device_id`, `is_online`, dan `last_seen_at`; kolom `id` harus dibuat otomatis dan kolom perangkat lain harus nullable atau memiliki default agar upsert dapat berjalan (`name` ditangani trigger dari migrasi `002`). View `v_relay_run_history` harus memiliki kolom `device_id` dan `pump`. Kolom `recorded_at` log diisi waktu server database. Filter tanggal bersifat inklusif. Telemetri dan log relay diurutkan berdasarkan `recorded_at` menurun; urutan relay runs mengikuti hasil view dan tidak dijamin karena struktur tanggal view tidak ditentukan.
+Skema diharapkan menggunakan nilai teks `devices.device_id` pada kolom `device_id` tabel log dan view. Upsert telemetri memasukkan hanya `device_id`, `is_online`, dan `last_seen_at`; kolom `id` harus dibuat otomatis dan kolom perangkat lain harus nullable atau memiliki default agar upsert dapat berjalan (`name` ditangani trigger dari migrasi `002`). View `v_relay_run_history` harus memiliki kolom `device_id` dan `pump`. Kolom `recorded_at` log diisi waktu server database. Filter tanggal bersifat inklusif. Telemetri dan log relay diurutkan berdasarkan `recorded_at` menurun; relay runs berdasarkan `started_at` menurun.
 
 ## API
 

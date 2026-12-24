@@ -104,6 +104,27 @@ test('normalizes NaN and missing event fields while preserving large durations',
   assert.match(pool.calls[0].text, /\$12::numeric/);
 });
 
+test('relay event stores boot_id and seq, and still saves when they are invalid or unmigrated', async (t) => {
+  const pool = fakePool();
+  const data = { mode: 'MANUAL', channel: 1, pump: 'pump_a', action: 'ON' };
+  const send = (extra) => ingest(pool, 'hydroponic/tower_1/event', message({ ...data, ...extra }));
+  await send({ boot_id: 'AB12CD34-1234', seq: 7 });
+  await send({ boot_id: 'bad\u0000id', seq: -1 });
+  assert.match(pool.calls[0].text, /recorded_at, boot_id, seq\)/);
+  assert.deepEqual(pool.calls[0].values.slice(13), ['AB12CD34-1234', 7]);
+  assert.doesNotMatch(pool.calls[1].text, /boot_id/);
+  assert.equal(pool.calls[1].values.length, 13);
+
+  t.mock.method(console, 'warn', () => {});
+  const query = pool.query;
+  pool.query = async (text, values) => {
+    if (text.includes('boot_id')) throw Object.assign(new Error('column does not exist'), { code: '42703' });
+    return query(text, values);
+  };
+  await send({ boot_id: 'AB12CD34-1234', seq: 8 });
+  assert.equal(pool.calls[2].values.length, 13);
+});
+
 test('rejects invalid JSON, mismatched device and relay, and unknown status', async () => {
   const pool = fakePool();
   await assert.rejects(ingest(pool, 'hydroponic/tower_1/event', Buffer.from('{')), /Invalid JSON/);

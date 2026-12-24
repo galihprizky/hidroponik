@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#f5f8f5">
   <title>Hydroponic | Monitoring &amp; Kontrol</title>
-  <link rel="stylesheet" href="./styles.css?v=telemetry-table-2">
-  <script src="./app.js?v=command-source-1" defer></script>
+  <link rel="stylesheet" href="./styles.css?v=calibration-1">
+  <script src="./app.js?v=calibration-1" defer></script>
 </head>
 <body>
   <header class="topbar">
@@ -40,6 +40,25 @@
       </div>
     </section>
 
+    <section class="batch-panel" aria-labelledby="batch-title">
+      <div class="batch-info">
+        <div class="eyebrow section-eyebrow" id="batch-title">SIKLUS BATCH</div>
+        <div class="batch-current"><span class="badge badge-idle" id="batch-badge">MEMUAT</span><strong id="batch-code">-</strong></div>
+        <p id="batch-started">Memeriksa batch aktif...</p>
+      </div>
+      <div class="batch-actions">
+        <button class="button button-on" id="batch-start" type="button" disabled>Mulai Batch</button>
+        <button class="button button-emergency" id="batch-end" type="button" disabled>Akhiri Batch</button>
+      </div>
+      <div class="batch-export">
+        <label for="export-batch">Ekspor dataset</label>
+        <select id="export-batch"><option value="">Semua batch</option></select>
+        <a class="button button-outline" id="export-csv" download>CSV</a>
+        <a class="button button-outline" id="export-json" download>JSON</a>
+      </div>
+      <div class="feedback" id="batch-feedback" role="status" aria-live="polite"></div>
+    </section>
+
     <section class="section" aria-labelledby="sensor-title">
       <div class="section-heading">
         <div><div class="eyebrow section-eyebrow"><span class="section-index">01</span> LIVE MONITORING</div><h2 id="sensor-title">Kondisi lingkungan</h2><p>Data sensor terbaru dari perangkat Anda.</p></div>
@@ -67,8 +86,62 @@
       <div class="feedback" id="command-feedback" role="status" aria-live="polite">Belum ada perintah dikirim.</div>
     </section>
 
+    <section class="section" aria-labelledby="calibration-title">
+      <div class="section-heading">
+        <div><div class="eyebrow section-eyebrow"><span class="section-index">03</span> CALIBRATION</div><h2 id="calibration-title">Kalibrasi pompa</h2><p>Nilai mL per milidetik untuk estimasi dosis. Revisi baru tidak mengubah data lama.</p></div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>POMPA</th><th>KANAL</th><th>mL/ms AKTIF</th><th>ID KALIBRASI</th><th>BERLAKU SEJAK</th><th>METODE</th></tr></thead>
+          <tbody id="calibration-body"><tr><td class="table-empty" colspan="6">Menunggu data kalibrasi...</td></tr></tbody>
+        </table>
+      </div>
+      <form class="calibration-form" id="calibration-form">
+        <label>Pompa
+          <select id="calibration-pump" required>
+            <option value="pump_a">pump_a (CH1)</option>
+            <option value="pump_b">pump_b (CH2)</option>
+            <option value="ph_up">ph_up (CH3)</option>
+            <option value="ph_down">ph_down (CH4)</option>
+            <option value="pump_water">pump_water (CH5)</option>
+          </select>
+        </label>
+        <label>mL per ms baru
+          <input id="calibration-value" type="number" step="any" min="0.000001" max="1" required placeholder="0.002">
+        </label>
+        <label>Metode ukur (opsional)
+          <input id="calibration-method" maxlength="255" list="calibration-methods" autocomplete="off">
+          <datalist id="calibration-methods"><option value="Gelas ukur"></option><option value="Timbangan"></option></datalist>
+        </label>
+        <label>Catatan (opsional)
+          <input id="calibration-notes" maxlength="255" autocomplete="off">
+        </label>
+        <button class="button button-on" id="calibration-save" type="submit" disabled>Simpan revisi</button>
+      </form>
+      <div class="feedback" id="calibration-feedback" role="status" aria-live="polite"></div>
+      <div class="history-heading">
+        <h3>Riwayat revisi kalibrasi</h3>
+        <label>Tampilkan
+          <select id="calibration-filter">
+            <option value="">Semua pompa</option>
+            <option value="pump_a">pump_a</option>
+            <option value="pump_b">pump_b</option>
+            <option value="ph_up">ph_up</option>
+            <option value="ph_down">ph_down</option>
+            <option value="pump_water">pump_water</option>
+          </select>
+        </label>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>ID</th><th>POMPA</th><th>mL/ms</th><th>STATUS</th><th>BERLAKU SEJAK</th><th>SAMPAI</th><th>METODE</th><th>CATATAN</th></tr></thead>
+          <tbody id="calibration-history-body"><tr><td class="table-empty" colspan="8">Menunggu data kalibrasi...</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
     <section class="section logs-section" aria-labelledby="logs-title">
-      <div class="section-heading logs-heading"><div><div class="eyebrow section-eyebrow"><span class="section-index">03</span> LOG DATA</div><h2 id="logs-title">Riwayat perangkat</h2><p>Aktivitas relay dan telemetri yang tersimpan.</p></div></div>
+      <div class="section-heading logs-heading"><div><div class="eyebrow section-eyebrow"><span class="section-index">04</span> LOG DATA</div><h2 id="logs-title">Riwayat perangkat</h2><p>Aktivitas relay dan telemetri yang tersimpan.</p></div></div>
       <div class="log-group">
         <h3>Aktivitas terakhir</h3>
         <p class="log-count">10 catatan aksi relay terbaru</p>
@@ -76,6 +149,16 @@
           <table>
             <thead><tr><th>WAKTU</th><th>POMPA</th><th>AKSI</th><th>SUMBER</th><th>KETERANGAN</th></tr></thead>
             <tbody id="log-body"><tr><td class="table-empty" colspan="5">Menunggu data aktivitas...</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="log-group">
+        <h3>Riwayat durasi pompa</h3>
+        <p class="log-count">10 siklus ON–OFF terbaru</p>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>MULAI</th><th>POMPA</th><th>DURASI (ms)</th><th>ESTIMASI (mL)</th><th>LEVEL AIR (cm)</th><th>HST</th><th>BATCH</th></tr></thead>
+            <tbody id="run-body"><tr><td class="table-empty" colspan="7">Menunggu data pompa...</td></tr></tbody>
           </table>
         </div>
       </div>
@@ -91,6 +174,36 @@
       </div>
     </section>
   </main>
+  <dialog class="modal" id="batch-start-dialog" aria-labelledby="batch-start-title">
+    <form id="batch-start-form">
+      <h3 id="batch-start-title">Mulai batch baru</h3>
+      <p id="batch-start-text"></p>
+      <label for="batch-code-input">Kode batch</label>
+      <input id="batch-code-input" required maxlength="64" pattern="[A-Za-z0-9][A-Za-z0-9_.\-]*" placeholder="SELADA-2027-01" autocomplete="off">
+      <small>Huruf, angka, titik, garis bawah, atau tanda hubung; tanpa spasi.</small>
+      <label for="batch-notes-input">Catatan (opsional)</label>
+      <textarea id="batch-notes-input" maxlength="255" rows="3"></textarea>
+      <div class="feedback error" id="batch-start-error" role="alert"></div>
+      <div class="modal-actions"><button class="button button-off" id="batch-start-cancel" type="button">Batal</button><button class="button button-on" id="batch-start-submit" type="submit">Mulai</button></div>
+    </form>
+  </dialog>
+  <dialog class="modal" id="batch-end-dialog" aria-labelledby="batch-end-title">
+    <h3 id="batch-end-title">Akhiri batch aktif?</h3>
+    <p id="batch-end-text"></p>
+    <div class="feedback error" id="batch-end-error" role="alert"></div>
+    <div class="modal-actions"><button class="button button-off" id="batch-end-cancel" type="button">Batal</button><button class="button button-emergency" id="batch-end-confirm" type="button">Ya, akhiri</button></div>
+  </dialog>
+  <dialog class="modal" id="calibration-dialog" aria-labelledby="calibration-dialog-title">
+    <h3 id="calibration-dialog-title">Simpan revisi kalibrasi?</h3>
+    <p id="calibration-dialog-text"></p>
+    <div class="feedback error" id="calibration-error" role="alert"></div>
+    <div class="modal-actions"><button class="button button-off" id="calibration-cancel" type="button">Batal</button><button class="button button-on" id="calibration-confirm" type="button">Ya, simpan</button></div>
+  </dialog>
+  <dialog class="modal" id="batch-summary-dialog" aria-labelledby="batch-summary-title">
+    <h3 id="batch-summary-title">Batch ditutup</h3>
+    <div id="batch-summary"></div>
+    <div class="modal-actions"><button class="button button-on" id="batch-summary-close" type="button">Tutup</button></div>
+  </dialog>
   <footer class="footer"><div><span>hydroponic<span class="brand-dot">.</span></span><span>Monitoring &amp; kontrol sistem hidroponik</span></div><span>DIRANCANG UNTUK PERTUMBUHAN YANG LEBIH BAIK</span></footer>
 </body>
 </html>

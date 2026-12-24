@@ -47,7 +47,7 @@ function csvCell(value) {
   return /[",\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
 }
 
-function filterQuery(table, deviceId, options, ordered) {
+function filterQuery(table, deviceId, options, orderColumn) {
   const values = [deviceId];
   const conditions = ['device_id = $1'];
   for (const [key, column, operator] of [
@@ -60,7 +60,7 @@ function filterQuery(table, deviceId, options, ordered) {
   }
   values.push(options.limit);
   return {
-    text: `SELECT * FROM ${table} WHERE ${conditions.join(' AND ')}${ordered ? ' ORDER BY recorded_at DESC' : ''} LIMIT $${values.length}`,
+    text: `SELECT * FROM ${table} WHERE ${conditions.join(' AND ')} ORDER BY ${orderColumn} DESC LIMIT $${values.length}`,
     values,
   };
 }
@@ -85,17 +85,17 @@ export function createDeviceController(pool, mqttClient) {
     },
     async telemetry(req, res) {
       const options = queryOptions(req.query, ['limit', 'from', 'to']);
-      const result = await pool.query(filterQuery('telemetry_logs', req.params.deviceId, options, true));
+      const result = await pool.query(filterQuery('telemetry_logs', req.params.deviceId, options, 'recorded_at'));
       res.json(result.rows);
     },
     async relayLogs(req, res) {
       const options = queryOptions(req.query, ['limit', 'pump', 'action', 'from', 'to']);
-      const result = await pool.query(filterQuery('relay_state_logs', req.params.deviceId, options, true));
+      const result = await pool.query(filterQuery('relay_state_logs', req.params.deviceId, options, 'recorded_at'));
       res.json(result.rows);
     },
     async relayRuns(req, res) {
       const options = queryOptions(req.query, ['limit', 'pump']);
-      const result = await pool.query(filterQuery('v_relay_run_history', req.params.deviceId, options, false));
+      const result = await pool.query(filterQuery('v_relay_run_history', req.params.deviceId, options, 'started_at'));
       res.json(result.rows);
     },
     async exportTrainingEvents(req, res) {

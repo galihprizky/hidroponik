@@ -1,10 +1,19 @@
 import { Router } from 'express';
+import { createBatchController } from '../controllers/batches.js';
+import { createCalibrationController } from '../controllers/calibrations.js';
 import { createDeviceController, validateDeviceId } from '../controllers/devices.js';
 
 export function createRoutes(pool, mqttClient) {
   const router = Router();
   const controller = createDeviceController(pool, mqttClient);
+  const batches = createBatchController(pool);
   const handle = (fn) => (req, res, next) => Promise.resolve(fn(req, res)).catch(next);
+  router.get('/api/batches', handle(batches.list));
+  router.post('/api/batches/start', handle(batches.start));
+  router.post('/api/batches/:id/end', handle(batches.end));
+  const calibrations = createCalibrationController(pool);
+  router.get('/api/calibrations', handle(calibrations.list));
+  router.post('/api/calibrations', handle(calibrations.create));
   router.get('/health', handle(controller.health));
   router.get('/api/devices', handle(controller.devices));
   router.get('/api/export/training-relay-events', handle(controller.exportTrainingEvents));
