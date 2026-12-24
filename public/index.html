@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#f5f8f5">
   <title>Hydroponic | Monitoring &amp; Kontrol</title>
-  <link rel="stylesheet" href="./styles.css?v=calibration-1">
-  <script src="./app.js?v=calibration-1" defer></script>
+  <link rel="stylesheet" href="./styles.css?v=dataset-1">
+  <script src="./app.js?v=dataset-1" defer></script>
 </head>
 <body>
   <header class="topbar">
@@ -163,12 +163,12 @@
         </div>
       </div>
       <div class="log-group">
-        <h3>Log telemetri</h3>
-        <p class="log-count">100 catatan telemetri terbaru</p>
+        <h3>Dataset training</h3>
+        <p class="log-count">100 event pompa terbaru, kolom sama dengan ekspor CSV/JSON</p>
         <div class="table-wrap">
           <table>
-            <thead><tr><th>WAKTU</th><th>MODE</th><th>UPTIME (ms)</th><th>pH</th><th>pH (mV)</th><th>PPM</th><th>EC</th><th>EC (mV)</th><th>SUHU AIR (°C)</th><th>LEVEL AIR (cm)</th><th>JARAK (cm)</th><th>RELAY</th></tr></thead>
-            <tbody id="telemetry-log-body"><tr><td class="table-empty" colspan="12">Menunggu data telemetri...</td></tr></tbody>
+            <thead><tr><th>recorded_at</th><th>id</th><th>device_id</th><th>mode</th><th>batch_id</th><th>hst</th><th>channel</th><th>pump</th><th>action</th><th>is_active</th><th>source</th><th>reason</th><th>duration_ms</th><th>ml_per_ms</th><th>estimated_ml_calc</th><th>water_level_cm</th><th>ph_ref</th><th>ppm_ref</th><th>water_temp_ref</th><th>boot_id</th><th>seq</th><th>calibration_id</th></tr></thead>
+            <tbody id="dataset-body"><tr><td class="table-empty" colspan="22">Menunggu data dataset...</td></tr></tbody>
           </table>
         </div>
       </div>

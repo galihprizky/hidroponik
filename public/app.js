@@ -12,7 +12,13 @@ const deviceStatus = document.querySelector('#device-status');
 const lastSeen = document.querySelector('#last-seen');
 const telemetryTime = document.querySelector('#telemetry-time');
 const logBody = document.querySelector('#log-body');
-const telemetryLogBody = document.querySelector('#telemetry-log-body');
+const datasetBody = document.querySelector('#dataset-body');
+// Same names as the CSV/JSON export, with recorded_at moved first.
+const datasetColumns = [
+  'recorded_at', 'id', 'device_id', 'mode', 'batch_id', 'hst', 'channel', 'pump', 'action', 'is_active', 'source',
+  'reason', 'duration_ms', 'ml_per_ms', 'estimated_ml_calc', 'water_level_cm', 'ph_ref', 'ppm_ref', 'water_temp_ref',
+  'boot_id', 'seq', 'calibration_id',
+];
 const feedback = document.querySelector('#command-feedback');
 const apiStatus = document.querySelector('#api-status');
 const apiDot = document.querySelector('#api-dot');
@@ -157,28 +163,13 @@ function renderLogs(logs) {
   logBody.replaceChildren(...rows);
 }
 
-function renderTelemetryLogs(logs) {
-  if (!logs.length) return emptyTable(telemetryLogBody, 12, 'Belum ada data telemetri.');
-  const rows = logs.slice(0, 100).map((log) => {
-    const row = document.createElement('tr');
-    const relays = pumps
-      .filter((pump) => typeof log.relays?.[pump.key] === 'boolean')
-      .map((pump) => `${pump.key}: ${log.relays[pump.key] ? 'ON' : 'OFF'}`)
-      .join(', ');
-    const values = [
-      formatTime(log.recorded_at), log.mode ?? '-', formatSensor(log.uptime_ms),
-      ...['ph', 'ph_mv', 'ppm', 'ec', 'ec_mv', 'water_temp_c', 'water_level_cm', 'distance_cm']
-        .map((field) => formatSensor(log[field])),
-      relays || '-',
-    ];
-    for (const value of values) {
-      const cell = document.createElement('td');
-      cell.textContent = value;
-      row.append(cell);
-    }
-    return row;
-  });
-  telemetryLogBody.replaceChildren(...rows);
+function renderDataset(events) {
+  if (!events.length) return emptyTable(datasetBody, datasetColumns.length, 'Belum ada event pompa.');
+  datasetBody.replaceChildren(...events.slice(0, 100).map((event) => textRow(datasetColumns.map((column) => {
+    const value = event[column];
+    if (column === 'recorded_at') return formatTime(value);
+    return value === null || value === undefined || value === '' ? '-' : String(value);
+  }))));
 }
 
 function updateExportLinks() {
@@ -303,17 +294,20 @@ async function refresh() {
   const prefix = `./api/devices/${encodeURIComponent(id)}`;
   const results = await Promise.allSettled([
     getList('./api/devices', controller.signal),
-    getList(`${prefix}/telemetry?limit=100`, controller.signal),
+    getList(`${prefix}/telemetry?limit=1`, controller.signal),
     getList(`${prefix}/relay-logs?limit=10`, controller.signal),
     getList(`${prefix}/relay-runs?limit=10`, controller.signal),
     getList(`./api/batches?device_id=${encodeURIComponent(id)}`, controller.signal),
     getList(`./api/calibrations?device_id=${encodeURIComponent(id)}`, controller.signal),
+    getList(`${prefix}/training-events?limit=100`, controller.signal),
   ]);
   clearTimeout(timeout);
   if (request === controller) request = null;
   if (currentGeneration !== generation) return;
-  const [devices, telemetry, logs, runs, batchList, calibrationList] = results;
-  // Batch and calibration errors are shown in their own panels so monitoring status stays accurate before migration.
+  const [devices, telemetry, logs, runs, batchList, calibrationList, dataset] = results;
+  // These panels show their own errors so monitoring status stays accurate before migration.
+  if (dataset.status === 'fulfilled') renderDataset(dataset.value);
+  else emptyTable(datasetBody, datasetColumns.length, `Gagal memuat dataset: ${dataset.reason.message}`);
   if (batchList.status === 'fulfilled') renderBatches(batchList.value);
   else renderBatches(null, `Gagal memuat batch: ${batchList.reason.message}`);
   if (calibrationList.status === 'fulfilled') renderCalibrations(calibrationList.value);
@@ -324,11 +318,9 @@ async function refresh() {
   else { setDeviceStatus('neutral'); lastSeen.textContent = '-'; }
   if (telemetry.status === 'fulfilled') {
     renderTelemetry(telemetry.value[0] ?? null);
-    renderTelemetryLogs(telemetry.value);
   } else {
     renderTelemetry(null);
     telemetryTime.textContent = 'Gagal memuat data';
-    emptyTable(telemetryLogBody, 12, 'Gagal memuat data telemetri.');
   }
   if (logs.status === 'fulfilled') renderLogs(logs.value);
   else emptyTable(logBody, 5, 'Gagal memuat aktivitas relay.');
@@ -562,7 +554,7 @@ deviceSelect.addEventListener('change', () => {
   lastSeen.textContent = '-';
   renderTelemetry(null);
   emptyTable(logBody, 5, 'Menunggu data aktivitas...');
-  emptyTable(telemetryLogBody, 12, 'Menunggu data telemetri...');
+  emptyTable(datasetBody, datasetColumns.length, 'Menunggu data dataset...');
   emptyTable(runBody, 7, 'Menunggu data pompa...');
   renderBatches(null, 'Memeriksa batch aktif...');
   showBatchFeedback('');

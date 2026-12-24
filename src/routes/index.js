@@ -21,6 +21,7 @@ export function createRoutes(pool, mqttClient) {
   router.get('/api/devices/:deviceId/telemetry', handle(controller.telemetry));
   router.get('/api/devices/:deviceId/relay-logs', handle(controller.relayLogs));
   router.get('/api/devices/:deviceId/relay-runs', handle(controller.relayRuns));
+  router.get('/api/devices/:deviceId/training-events', handle(controller.trainingEvents));
   router.post('/api/devices/:deviceId/cmd/relay', handle(controller.relayCommand));
   return router;
 }

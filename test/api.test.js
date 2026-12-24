@@ -309,6 +309,9 @@ test('migrations let ingest store devices and relay context that the API returns
   );
   const latest = (await snapshot()).at(-1);
   assert.deepEqual([latest.calibration_id, latest.estimated_ml_calc], [saved.calibration.calibration_id, '5.000']);
+  const newest = await (await fetch(`${api.base}/api/devices/${device}/training-events?limit=2`)).json();
+  assert.equal(newest.length, 2);
+  assert.equal(newest[0].id, latest.id);
 
   for (const sql of [
     'UPDATE pump_calibrations SET ml_per_ms = 0.5 WHERE device_id = $1',
@@ -441,21 +444,33 @@ test('dashboard resolves assets and API requests within its deployment path', as
     runInNewContext(script, context);
     await new Promise((resolve) => setImmediate(resolve));
     await runInNewContext("sendCommand({ all_off: true }, {})", context);
-    assert.deepEqual(calls.slice(0, 7).map(({ url, method }) => [method, url.pathname + url.search]), [
+    assert.deepEqual(calls.slice(0, 8).map(({ url, method }) => [method, url.pathname + url.search]), [
       ['GET', `${prefix}api/devices`],
-      ['GET', `${prefix}api/devices/hydro_tower_01/telemetry?limit=100`],
+      ['GET', `${prefix}api/devices/hydro_tower_01/telemetry?limit=1`],
       ['GET', `${prefix}api/devices/hydro_tower_01/relay-logs?limit=10`],
       ['GET', `${prefix}api/devices/hydro_tower_01/relay-runs?limit=10`],
       ['GET', `${prefix}api/batches?device_id=hydro_tower_01`],
       ['GET', `${prefix}api/calibrations?device_id=hydro_tower_01`],
+      ['GET', `${prefix}api/devices/hydro_tower_01/training-events?limit=100`],
       ['POST', `${prefix}api/devices/hydro_tower_01/cmd/relay`],
     ]);
   }
 });
 
-test('dashboard displays telemetry for the selected device and handles empty or failed requests', async () => {
+test('returns the newest training events first', async (t) => {
+  const { base, queries, pool } = await setup(t);
+  const url = `${base}/api/devices/hydro_tower_01/training-events`;
+  assert.equal((await fetch(`${url}?limit=100`)).status, 200);
+  assert.match(queries[0].text, /FROM v_training_relay_events WHERE device_id = \$1 ORDER BY recorded_at DESC, id DESC LIMIT \$2/);
+  assert.deepEqual(queries[0].values, ['hydro_tower_01', 100]);
+  assert.equal((await fetch(`${url}?limit=1001`)).status, 400);
+  pool.query = async () => { throw Object.assign(new Error('relation does not exist'), { code: '42P01' }); };
+  assert.equal((await fetch(url)).status, 503);
+});
+
+test('dashboard displays the training dataset for the selected device and handles empty or failed requests', async () => {
   const html = await readFile(new URL('../public/index.html', import.meta.url), 'utf8');
-  assert.match(html, /<h3>Aktivitas terakhir<\/h3>[\s\S]*id="log-body"[\s\S]*<h3>Log telemetri<\/h3>[\s\S]*id="telemetry-log-body"/);
+  assert.match(html, /<h3>Aktivitas terakhir<\/h3>[\s\S]*id="log-body"[\s\S]*<h3>Dataset training<\/h3>[\s\S]*id="dataset-body"/);
   assert.doesNotMatch(html, /role="tab|<div class="log-group"[^>]*hidden/);
   const script = await readFile(new URL('../public/app.js', import.meta.url), 'utf8');
   const elements = new Map();
@@ -484,7 +499,7 @@ test('dashboard displays telemetry for the selected device and handles empty or 
   const selector = document.querySelector('#device-select');
   selector.value = 'tower_1';
   selector.options = [{ value: 'tower_1' }];
-  let failTelemetry = false;
+  let failDataset = false;
   const calls = [];
   const context = {
     document, AbortController, URLSearchParams, setTimeout, clearTimeout,
@@ -493,12 +508,12 @@ test('dashboard displays telemetry for the selected device and handles empty or 
     fetch: async (path) => {
       calls.push(path);
       if (path === './api/devices') return { ok: true, json: async () => [{ device_id: 'tower_1' }, { device_id: 'tower_2' }] };
-      if (path.includes('/telemetry?')) {
-        if (failTelemetry) return { ok: false, status: 500 };
-        const rows = path.includes('tower_1') ? [{
-          mode: 'MANUAL', uptime_ms: '10000', ph: '6.5', water_temp_c: null,
-          water_level_cm: 0, relays: { pump_a: true, pump_b: false },
-        }] : [];
+      if (path.includes('/training-events?')) {
+        if (failDataset) return { ok: false, status: 500 };
+        const rows = path.includes('tower_1') ? [
+          { id: '2', action: 'OFF', is_active: false, hst: 0, estimated_ml_calc: '10.000' },
+          { id: '1', action: 'ON', is_active: true, hst: 0, estimated_ml_calc: null },
+        ] : [];
         return { ok: true, json: async () => rows };
       }
       return { ok: true, json: async () => [] };
@@ -506,19 +521,23 @@ test('dashboard displays telemetry for the selected device and handles empty or 
   };
   runInNewContext(script, context);
   await new Promise((resolve) => setImmediate(resolve));
-  const body = elements.get('#telemetry-log-body');
+  const body = elements.get('#dataset-body');
+  const headers = [...html.split('<h3>Dataset training</h3>')[1].split('</thead>')[0].matchAll(/<th>([^<]+)<\/th>/g)]
+    .map((match) => match[1]);
 
-  assert.deepEqual(body.children[0].children.map((cell) => cell.textContent),
-    ['-', 'MANUAL', '10000', '6.5', '-', '-', '-', '-', '-', '0', '-', 'pump_a: ON, pump_b: OFF']);
+  const cells = body.children.map((row) => Object.fromEntries(row.children.map((cell, index) => [headers[index], cell.textContent])));
+  assert.equal(body.children[0].children.length, headers.length);
+  assert.deepEqual(cells.map((row) => [row.id, row.action, row.is_active, row.hst, row.estimated_ml_calc, row.boot_id]),
+    [['2', 'OFF', 'false', '0', '10.000', '-'], ['1', 'ON', 'true', '0', '-', '-']]);
 
   selector.value = 'tower_2';
   selector.listeners.change();
   await new Promise((resolve) => setImmediate(resolve));
-  assert.ok(calls.includes('./api/devices/tower_2/telemetry?limit=100'));
-  assert.equal(body.children[0].children[0].textContent, 'Belum ada data telemetri.');
-  assert.equal(body.children[0].children[0].colSpan, 12);
+  assert.ok(calls.includes('./api/devices/tower_2/training-events?limit=100'));
+  assert.equal(body.children[0].children[0].textContent, 'Belum ada event pompa.');
+  assert.equal(body.children[0].children[0].colSpan, headers.length);
 
-  failTelemetry = true;
+  failDataset = true;
   await runInNewContext('refresh()', context);
-  assert.equal(body.children[0].children[0].textContent, 'Gagal memuat data telemetri.');
+  assert.equal(body.children[0].children[0].textContent, 'Gagal memuat dataset: HTTP 500');
 });

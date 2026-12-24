@@ -115,7 +115,7 @@ $env:TEST_DATABASE_URL = "postgresql://postgres:<PASSWORD>@localhost:5432/DB_HID
 
 Buka `http://localhost:3030` (atau port `PORT` yang dikonfigurasi) setelah backend berjalan. Dashboard memilih `hydro_tower_01` secara default; perangkat lain yang terdaftar dapat dipilih. Data diperbarui setiap 3 detik dan dapat dijeda. Status dan sensor berasal dari telemetri terakhir, bukan konfirmasi langsung perangkat; jika data gagal dimuat atau belum tersedia, status ditampilkan sebagai tidak diketahui.
 
-Pada bagian riwayat perangkat, tabel **Aktivitas terakhir** menampilkan 10 log relay terbaru, **Riwayat durasi pompa** menampilkan 10 siklus ON–OFF terbaru, dan tabel **Log telemetri** menampilkan 100 catatan telemetri terbaru dari database untuk perangkat yang dipilih. Panel **Siklus batch** menampilkan batch aktif, tombol Mulai/Akhiri Batch, serta unduhan dataset CSV/JSON per batch. Panel **Kalibrasi pompa** menampilkan nilai aktif, form revisi, dan riwayatnya. Tabel mengikuti pengaturan pembaruan dashboard; geser horizontal untuk melihat semua kolom pada layar sempit.
+Pada bagian riwayat perangkat, tabel **Aktivitas terakhir** menampilkan 10 log relay terbaru, **Riwayat durasi pompa** menampilkan 10 siklus ON–OFF terbaru, dan tabel **Dataset training** menampilkan 100 event pompa terbaru dengan kolom yang sama seperti ekspor CSV/JSON (data sensor terbaru tetap ada di kartu sensor). Panel **Siklus batch** menampilkan batch aktif, tombol Mulai/Akhiri Batch, serta unduhan dataset CSV/JSON per batch. Panel **Kalibrasi pompa** menampilkan nilai aktif, form revisi, dan riwayatnya. Tabel mengikuti pengaturan pembaruan dashboard; geser horizontal untuk melihat semua kolom pada layar sempit.
 
 File dashboard dikirim dengan `Cache-Control: no-cache` agar browser memeriksa versi terbaru. Saat mengubah JavaScript atau CSS, perbarui parameter `v` pada referensi aset di `public/index.html`; pastikan reverse proxy tidak mengabaikan query string atau menimpa kebijakan cache.
 
@@ -157,6 +157,7 @@ Semua respons berhasil berupa JSON. Kesalahan validasi menghasilkan `400`, peran
 | GET | `/api/devices/:deviceId/telemetry` | `limit`, `from`, `to` |
 | GET | `/api/devices/:deviceId/relay-logs` | `limit`, `pump`, `action`, `from`, `to` |
 | GET | `/api/devices/:deviceId/relay-runs` | `limit`, `pump` |
+| GET | `/api/devices/:deviceId/training-events` | `limit` (baris dataset, terbaru lebih dulu) |
 | POST | `/api/devices/:deviceId/cmd/relay` | JSON perintah di bawah |
 | GET | `/api/export/training-relay-events` | `format` (`json` default atau `csv`), `device_id`, `batch_id`, `from`, `to` |
 

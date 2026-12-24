@@ -98,6 +98,16 @@ export function createDeviceController(pool, mqttClient) {
       const result = await pool.query(filterQuery('v_relay_run_history', req.params.deviceId, options, 'started_at'));
       res.json(result.rows);
     },
+    async trainingEvents(req, res) {
+      const options = queryOptions(req.query, ['limit']);
+      try {
+        const result = await pool.query(filterQuery('v_training_relay_events', req.params.deviceId, options, 'recorded_at DESC, id'));
+        res.json(result.rows);
+      } catch (error) {
+        if (error.code !== '42P01') throw error;
+        res.status(503).json({ error: 'Training view is missing; run migrations/001_training_context.sql' });
+      }
+    },
     async exportTrainingEvents(req, res) {
       const options = exportOptions(req.query);
       const values = [];
