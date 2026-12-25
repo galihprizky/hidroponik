@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#f5f8f5">
   <title>Hydroponic | Monitoring &amp; Kontrol</title>
-  <link rel="stylesheet" href="./styles.css?v=dataset-1">
-  <script src="./app.js?v=dataset-1" defer></script>
+  <link rel="stylesheet" href="./styles.css?v=timeseries-1">
+  <script src="./app.js?v=timeseries-1" defer></script>
 </head>
 <body>
   <header class="topbar">
@@ -55,6 +55,13 @@
         <select id="export-batch"><option value="">Semua batch</option></select>
         <a class="button button-outline" id="export-csv" download>CSV</a>
         <a class="button button-outline" id="export-json" download>JSON</a>
+      </div>
+      <div class="batch-export">
+        <label for="series-batch">Ekspor time series</label>
+        <select id="series-batch"><option value="">Batch aktif</option></select>
+        <select id="series-interval" aria-label="Interval time series"><option value="1m">Interval 1m</option><option value="5m">Interval 5m</option></select>
+        <button class="button button-outline" id="series-csv" type="button">Download CSV</button>
+        <button class="button button-outline" id="series-json" type="button">Download JSON</button>
       </div>
       <div class="feedback" id="batch-feedback" role="status" aria-live="polite"></div>
     </section>

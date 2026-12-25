@@ -142,10 +142,8 @@ test('exports the training view as filtered JSON or CSV without truncating', asy
   assert.equal((await fetch(url)).status, 503);
 });
 
-// Runs the real migrations against a development database inside a transaction that is always rolled back.
-test('migrations let ingest store devices and relay context that the API returns', {
-  skip: !process.env.TEST_DATABASE_URL && 'set TEST_DATABASE_URL to run against a development database',
-}, async (t) => {
+// Runs the real migrations inside a transaction that is always rolled back.
+async function migratedDatabase(t) {
   const client = new pg.Client({ connectionString: process.env.TEST_DATABASE_URL, connectionTimeoutMillis: 5000 });
   await client.connect();
   t.after(async () => {
@@ -160,13 +158,21 @@ test('migrations let ingest store devices and relay context that the API returns
   }
   await client.query('BEGIN');
   for (const sql of [...migrations, ...migrations.slice(1)]) await client.query(sql);
+  return client;
+}
+
+const needsDatabase = { skip: !process.env.TEST_DATABASE_URL && 'set TEST_DATABASE_URL to run against a development database' };
+
+test('migrations let ingest store devices and relay context that the API returns', needsDatabase, async (t) => {
+  const client = await migratedDatabase(t);
 
   const savepoints = { BEGIN: 'SAVEPOINT ingest', COMMIT: 'RELEASE SAVEPOINT ingest', ROLLBACK: 'ROLLBACK TO SAVEPOINT ingest' };
   const db = {
     query: (text, values) => client.query(text, values),
     connect: async () => ({ query: (text, values) => client.query(savepoints[text] ?? text, values), release() {} }),
   };
-  const device = 'migration_test_tower';  const send = (kind, data) => ingest(db, `hydroponic/${device}/${kind}`, Buffer.from(JSON.stringify(data)));
+  const device = 'migration_test_tower';
+  const send = (kind, data) => ingest(db, `hydroponic/${device}/${kind}`, Buffer.from(JSON.stringify(data)));
   const deviceName = async () => (await client.query('SELECT name FROM devices WHERE device_id = $1', [device])).rows[0].name;
 
   await send('telemetry', { mode: 'MANUAL', relays: { pump_a: false } });
@@ -322,6 +328,98 @@ test('migrations let ingest store devices and relay context that the API returns
     await assert.rejects(client.query(sql, [device]), /append-only/, sql);
     await client.query('ROLLBACK TO SAVEPOINT audit');
   }
+});
+
+test('time series export keeps every interval and never mixes batches', needsDatabase, async (t) => {
+  const client = await migratedDatabase(t);
+  const device = 'series_test_tower';
+  await client.query('INSERT INTO devices (device_id) VALUES ($1)', [device]);
+  const addBatch = async (code, startedAt, endedAt, active) => (await client.query(
+    `INSERT INTO crop_batches (device_id, batch_code, crop_name, planted_at, started_at, ended_at, is_active)
+     VALUES ($1::text, $2::text, $2::text, '2025-12-31', COALESCE($3::timestamptz, NOW() - INTERVAL '3 minutes'), $4, $5) RETURNING batch_id`,
+    [device, code, startedAt, endedAt, active],
+  )).rows[0].batch_id;
+  // A has no ended_at (saved before 003), so the next batch must bound its window.
+  const first = await addBatch('A', '2026-01-01T00:00:00Z', null, false);
+  const second = await addBatch('B', '2026-01-01T00:10:00Z', '2026-01-01T00:20:00Z', false);
+  const active = await addBatch('C', null, null, true);
+  await client.query(
+    "INSERT INTO pump_calibrations (device_id, pump_key, ml_per_ms, effective_from) VALUES ($1, 'pump_a', 0.002, '2025-01-01')",
+    [device],
+  );
+  const addTelemetry = (at, ph) => client.query(
+    `INSERT INTO telemetry_logs (device_id, mode, ph, relays, recorded_at)
+     VALUES ($1, 'MANUAL', $2, '{}', COALESCE($3::timestamptz, NOW() - INTERVAL '1 minute'))`,
+    [device, ph, at],
+  );
+  const addRelay = (batchId, at, channel, pump, action, duration) => client.query(
+    `INSERT INTO relay_state_logs (device_id, mode, channel, pump, action, is_active, duration_ms, batch_id, recorded_at)
+     VALUES ($1, 'MANUAL', $2, $3, $4, false, $5, $6, $7)`,
+    [device, channel, pump, action, duration, batchId, at],
+  );
+  await addTelemetry('2026-01-01T00:00:30Z', 6);
+  await addTelemetry('2026-01-01T00:00:45Z', 7);
+  await addTelemetry('2026-01-01T00:10:30Z', 5);
+  await addTelemetry(null, 6.2);
+  await addRelay(first, '2026-01-01T00:05:10Z', 1, 'pump_a', 'OFF', 5000);
+  await addRelay(first, '2026-01-01T00:05:50Z', 1, 'pump_a', 'OFF', 1000);
+  await addRelay(first, '2026-01-01T00:05:20Z', 2, 'pump_b', 'BLOCKED', null);
+  await addRelay(second, '2026-01-01T00:11:00Z', 2, 'pump_b', 'OFF', 1000);
+
+  const api = await setup(t);
+  api.pool.query = (text, values) => client.query(text, values);
+  const download = (query) => fetch(`${api.base}/api/timeseries/export?device_id=${device}&${query}`);
+  const series = async (query) => (await download(query)).json();
+
+  const minutes = await series(`batch_id=${first}&interval=1m`);
+  assert.equal(minutes.length, 10);
+  assert.deepEqual(
+    [minutes[0].time_wib, minutes[0].hst, minutes[0].telemetry_samples, minutes[0].ph, minutes[0].pump_a_duration_ms],
+    ['2026-01-01T07:00:00+07:00', 1, 2, 6.5, 0],
+  );
+  assert.deepEqual(
+    [minutes[5].telemetry_samples, minutes[5].ph, minutes[5].pump_a_duration_ms, minutes[5].pump_a_estimated_ml_calc, minutes[5].blocked_count],
+    [0, null, 6000, 12, 1],
+  );
+  assert.equal(minutes.reduce((sum, row) => sum + row.telemetry_samples, 0), 2);
+  assert.equal(minutes[1].ph, null, 'no forward fill');
+
+  const [, secondHalf] = await series(`batch_id=${first}&interval=5m`);
+  assert.equal(secondHalf.pump_a_duration_ms, 6000);
+
+  const later = await series(`batch_id=${second}`);
+  assert.deepEqual([later.length, later[0].ph, later[1].pump_b_duration_ms, later[1].pump_b_estimated_ml_calc, later[1].pump_a_duration_ms],
+    [10, 5, 1000, null, 0]);
+
+  const current = await series('interval=1m');
+  assert.ok(current.every((row) => row.batch_id === active));
+  assert.equal(current.reduce((sum, row) => sum + row.telemetry_samples, 0), 1);
+
+  const csv = await download(`batch_id=${first}&interval=5m&format=csv`);
+  assert.equal(csv.headers.get('content-disposition'), `attachment; filename="timeseries_${device}_batch-${first}_5m.csv"`);
+  assert.equal((await csv.text()).split('\r\n')[0],
+    'time_wib,batch_id,batch_code,hst,telemetry_samples,ph,ppm,ec,water_temp_c,water_level_cm,'
+    + ['pump_a', 'pump_b', 'ph_up', 'ph_down', 'pump_water'].map((pump) => `${pump}_duration_ms,${pump}_estimated_ml_calc`).join(',')
+    + ',blocked_count');
+  assert.equal((await fetch(`${api.base}/api/timeseries/export?device_id=another_tower&batch_id=${first}`)).status, 404);
+});
+
+test('time series export validates parameters and reports missing data', async (t) => {
+  const { base, queries, pool } = await setup(t);
+  const url = `${base}/api/timeseries/export`;
+  for (const query of ['', 'device_id=a%20b', 'device_id=t&interval=2m', 'device_id=t&format=xml',
+    'device_id=t&batch_id=0', 'device_id=t&from=x']) {
+    assert.equal((await fetch(`${url}?${query}`)).status, 400, query);
+  }
+  assert.equal(queries.length, 0);
+  pool.query = async () => ({ rows: [] });
+  let response = await fetch(`${url}?device_id=hydro_tower_01`);
+  assert.equal(response.status, 404);
+  assert.match((await response.json()).error, /No active batch/);
+  pool.query = async () => ({ rows: new Array(200001).fill({ batch_id: '1' }) });
+  assert.equal((await fetch(`${url}?device_id=hydro_tower_01`)).status, 400);
+  pool.query = async () => { throw Object.assign(new Error('column does not exist'), { code: '42703' }); };
+  assert.equal((await fetch(`${url}?device_id=hydro_tower_01`)).status, 503);
 });
 
 test('validates calibration revisions before opening a transaction', async (t) => {
@@ -500,6 +598,7 @@ test('dashboard displays the training dataset for the selected device and handle
   selector.value = 'tower_1';
   selector.options = [{ value: 'tower_1' }];
   let failDataset = false;
+  let failBatches = false;
   const calls = [];
   const context = {
     document, AbortController, URLSearchParams, setTimeout, clearTimeout,
@@ -515,6 +614,10 @@ test('dashboard displays the training dataset for the selected device and handle
           { id: '1', action: 'ON', is_active: true, hst: 0, estimated_ml_calc: null },
         ] : [];
         return { ok: true, json: async () => rows };
+      }
+      if (path.startsWith('./api/batches?')) {
+        if (failBatches) return { ok: false, status: 500 };
+        return { ok: true, json: async () => [{ batch_id: '7', batch_code: 'B-7', is_active: false }] };
       }
       return { ok: true, json: async () => [] };
     },
@@ -540,4 +643,10 @@ test('dashboard displays the training dataset for the selected device and handle
   failDataset = true;
   await runInNewContext('refresh()', context);
   assert.equal(body.children[0].children[0].textContent, 'Gagal memuat dataset: HTTP 500');
+
+  const seriesBatch = elements.get('#series-batch');
+  seriesBatch.value = '7';
+  failBatches = true;
+  await runInNewContext('refresh()', context);
+  assert.equal(seriesBatch.value, '7', 'a failed poll keeps the selected batch');
 });

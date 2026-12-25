@@ -47,6 +47,37 @@ SELECT r.recorded_at, r.pump, r.action, b.batch_code, b.is_active
  WHERE r.device_id = 'hydro_tower_01' ORDER BY r.recorded_at DESC LIMIT 5;
 ```
 
+### Ekspor time series
+
+`GET /api/timeseries/export` menghasilkan satu baris per interval selama batch, untuk diunduh sebagai file. Tombol **Download CSV/JSON** pada panel batch memakai endpoint ini.
+
+| Parameter | Nilai |
+| --- | --- |
+| `device_id` | wajib |
+| `batch_id` | opsional; default batch aktif (`404` jika tidak ada) |
+| `interval` | `1m` (default) atau `5m` |
+| `format` | `json` (default) atau `csv` |
+
+Kolom: `time_wib` (awal interval, WIB), `batch_id`, `batch_code`, `hst`, `telemetry_samples`, rata-rata `ph`, `ppm`, `ec`, `water_temp_c`, `water_level_cm`, lalu `<pompa>_duration_ms` dan `<pompa>_estimated_ml_calc` untuk kelima pompa, serta `blocked_count`.
+
+- Telemetri diambil dari rentang waktu batch (`started_at` sampai `ended_at`, batch berikutnya, atau sekarang). Event relay diambil dari `batch_id` yang tersimpan. Tidak ada forward-fill.
+- Interval tanpa telemetri tetap ada dengan `telemetry_samples` 0 dan nilai sensor kosong.
+- Durasi dan mL dijumlahkan dari event `OFF`, pada interval saat pompa mati. `0` berarti tidak ada event; kosong berarti nilainya tidak diketahui (misalnya belum ada kalibrasi).
+- Interval pertama dan terakhir bisa tidak penuh. Maksimum 200000 baris (sekitar 138 hari pada `1m`).
+- Memerlukan migrasi `001`–`003`.
+
+Uji di Linux; `-D -` menampilkan header dan `-OJ` menyimpan dengan nama dari `Content-Disposition`:
+
+```bash
+curl -sS -D - -OJ "http://localhost:3030/api/timeseries/export?device_id=hydro_tower_01&interval=5m&format=csv"
+```
+
+```
+Content-Disposition: attachment; filename="timeseries_hydro_tower_01_batch-2_5m.csv"
+```
+
+Di PowerShell gunakan `curl.exe` dengan opsi yang sama. Untuk batch tertentu tambahkan `&batch_id=<ID>`.
+
 ### Kalibrasi pompa
 
 `004` menambahkan `method`, `is_active`, dan `effective_to` pada `pump_calibrations`, menjamin satu revisi aktif per pompa, dan menolak `DELETE` atau perubahan nilai kalibrasi (append-only). Gunakan panel **Kalibrasi pompa** di dashboard atau API:

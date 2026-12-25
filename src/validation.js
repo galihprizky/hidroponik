@@ -89,6 +89,22 @@ export function calibrationRevision(body) {
   };
 }
 
+export const intervalSeconds = { '1m': 60, '5m': 300 };
+
+export function timeseriesQuery(query) {
+  for (const [key, value] of Object.entries(query)) {
+    if (!['device_id', 'batch_id', 'interval', 'format'].includes(key) || typeof value !== 'string') {
+      throw new InputError(`Invalid query parameter: ${key}`);
+    }
+  }
+  const { device_id: deviceId, batch_id: batchId, interval = '1m', format = 'json' } = query;
+  if (deviceId === undefined || !deviceIdPattern.test(deviceId)) throw new InputError('A valid device_id is required');
+  if (batchId !== undefined && !/^[1-9]\d{0,17}$/.test(batchId)) throw new InputError('batch_id must be a positive integer');
+  if (!Object.hasOwn(intervalSeconds, interval)) throw new InputError('interval must be 1m or 5m');
+  if (format !== 'json' && format !== 'csv') throw new InputError('format must be json or csv');
+  return { deviceId, batchId, interval, format };
+}
+
 export function command(body) {
   object(body, 'body');
   const allowed = ['all_off', 'pump', 'channel', 'state', 'duration_ms', 'source'];

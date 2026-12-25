@@ -1,3 +1,4 @@
+import { sendDataset } from '../export.js';
 import { actions, command, deviceIdPattern, InputError, pumps } from '../validation.js';
 
 function queryOptions(query, allowed) {
@@ -37,14 +38,6 @@ function exportOptions(query) {
   }
   checkTimeRange(query);
   return { ...query, format };
-}
-
-function csvCell(value) {
-  if (value === null || value === undefined) return '';
-  let text = value instanceof Date ? value.toISOString() : String(value);
-  // Stop spreadsheet programs from evaluating device-supplied text as a formula.
-  if (/^[=+\-@\t\r]/.test(text) && !Number.isFinite(Number(text))) text = `'${text}`;
-  return /[",\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
 }
 
 function filterQuery(table, deviceId, options, orderColumn) {
@@ -136,12 +129,7 @@ export function createDeviceController(pool, mqttClient) {
       if (result.rows.length > exportRowLimit) {
         throw new InputError(`Export exceeds ${exportRowLimit} rows; narrow the filters`);
       }
-      res.attachment(`training_relay_events.${options.format}`);
-      if (options.format === 'json') return res.json(result.rows);
-      const columns = result.fields.map((field) => field.name);
-      const lines = [columns, ...result.rows.map((row) => columns.map((column) => row[column]))]
-        .map((cells) => cells.map(csvCell).join(','));
-      res.send(`${lines.join('\r\n')}\r\n`);
+      sendDataset(res, 'training_relay_events', options.format, result);
     },
     async relayCommand(req, res) {
       const data = command(req.body);

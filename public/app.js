@@ -34,6 +34,8 @@ const batchStartButton = document.querySelector('#batch-start');
 const batchEndButton = document.querySelector('#batch-end');
 const batchFeedback = document.querySelector('#batch-feedback');
 const exportBatch = document.querySelector('#export-batch');
+const seriesBatch = document.querySelector('#series-batch');
+const seriesInterval = document.querySelector('#series-interval');
 const startDialog = document.querySelector('#batch-start-dialog');
 const startForm = document.querySelector('#batch-start-form');
 const startSubmit = document.querySelector('#batch-start-submit');
@@ -185,6 +187,22 @@ function batchName(batch) {
   return batch.batch_code ?? batch.crop_name;
 }
 
+function fillBatchSelect(select, emptyLabel) {
+  const selected = select.value;
+  const choices = [['', emptyLabel], ...batches.map((batch) => [String(batch.batch_id), `${batchName(batch)}${batch.is_active ? ' (aktif)' : ''}`])];
+  const signature = JSON.stringify(choices);
+  // Rebuilding on every poll would close an open dropdown.
+  if (select.signature === signature) return;
+  select.signature = signature;
+  select.replaceChildren(...choices.map(([value, label]) => {
+    const option = document.createElement('option');
+    option.value = value;
+    option.textContent = label;
+    return option;
+  }));
+  select.value = choices.some(([value]) => value === selected) ? selected : '';
+}
+
 function renderBatches(list, message = '') {
   batches = list ?? [];
   activeBatch = batches.find((batch) => batch.is_active) ?? null;
@@ -195,20 +213,10 @@ function renderBatches(list, message = '') {
     || (activeBatch ? `Mulai ${formatTime(activeBatch.started_at)}` : 'Event pompa saat ini tidak masuk batch mana pun.');
   batchStartButton.disabled = !list;
   batchEndButton.disabled = !activeBatch;
-
-  const selected = exportBatch.value;
-  const choices = [['', 'Semua batch'], ...batches.map((batch) => [String(batch.batch_id), `${batchName(batch)}${batch.is_active ? ' (aktif)' : ''}`])];
-  const signature = JSON.stringify(choices);
-  // Rebuilding on every poll would close an open dropdown.
-  if (exportBatch.signature !== signature) {
-    exportBatch.signature = signature;
-    exportBatch.replaceChildren(...choices.map(([value, label]) => {
-      const option = document.createElement('option');
-      option.value = value;
-      option.textContent = label;
-      return option;
-    }));
-    exportBatch.value = choices.some(([value]) => value === selected) ? selected : '';
+  // A failed poll keeps the current choices, so a selection is never silently reset.
+  if (list) {
+    fillBatchSelect(exportBatch, 'Semua batch');
+    fillBatchSelect(seriesBatch, 'Batch aktif');
   }
   updateExportLinks();
 }
@@ -387,6 +395,32 @@ function showBatchFeedback(message, state = '') {
   batchFeedback.textContent = message;
 }
 
+// Fetched rather than linked so API errors are shown instead of being saved as a file.
+async function downloadSeries(format, button) {
+  const query = new URLSearchParams({ device_id: deviceSelect.value, interval: seriesInterval.value, format });
+  if (seriesBatch.value) query.set('batch_id', seriesBatch.value);
+  button.disabled = true;
+  showBatchFeedback('Menyiapkan time series...');
+  try {
+    const response = await fetch(`./api/timeseries/export?${query}`, { cache: 'no-store' });
+    if (!response.ok) {
+      let data;
+      try { data = await response.json(); } catch { data = null; }
+      throw new Error(data?.error ?? `HTTP ${response.status}`);
+    }
+    const link = document.createElement('a');
+    link.download = response.headers.get('content-disposition')?.match(/filename="([^"]+)"/)?.[1] ?? `timeseries.${format}`;
+    link.href = URL.createObjectURL(await response.blob());
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+    showBatchFeedback(`${link.download} diunduh.`, 'success');
+  } catch (error) {
+    showBatchFeedback(`Gagal mengunduh time series: ${error.message}`, 'error');
+  } finally {
+    button.disabled = false;
+  }
+}
+
 // Discards any in-flight poll, which may still hold the previous state.
 function reloadNow() {
   cancelRefresh();
@@ -535,8 +569,10 @@ batchEndButton.addEventListener('click', () => {
 endConfirm.addEventListener('click', () => void endBatch());
 document.querySelector('#batch-end-cancel').addEventListener('click', () => endDialog.close());
 document.querySelector('#batch-summary-close').addEventListener('click', () => summaryDialog.close());
-exportBatch.addEventListener('change', updateExportLinks);
 updateExportLinks();
+for (const format of ['csv', 'json']) {
+  document.querySelector(`#series-${format}`).addEventListener('click', (event) => void downloadSeries(format, event.currentTarget));
+}
 calibrationForm.addEventListener('submit', reviewCalibration);
 calibrationConfirm.addEventListener('click', () => void saveCalibration());
 document.querySelector('#calibration-cancel').addEventListener('click', () => calibrationDialog.close());
@@ -556,6 +592,9 @@ deviceSelect.addEventListener('change', () => {
   emptyTable(logBody, 5, 'Menunggu data aktivitas...');
   emptyTable(datasetBody, datasetColumns.length, 'Menunggu data dataset...');
   emptyTable(runBody, 7, 'Menunggu data pompa...');
+  // Batch ids belong to the previous device.
+  exportBatch.value = '';
+  seriesBatch.value = '';
   renderBatches(null, 'Memeriksa batch aktif...');
   showBatchFeedback('');
   renderCalibrations(null, 'Menunggu data kalibrasi...');

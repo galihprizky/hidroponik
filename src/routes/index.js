@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { createBatchController } from '../controllers/batches.js';
 import { createCalibrationController } from '../controllers/calibrations.js';
 import { createDeviceController, validateDeviceId } from '../controllers/devices.js';
+import { createTimeseriesController } from '../controllers/timeseries.js';
 
 export function createRoutes(pool, mqttClient) {
   const router = Router();
@@ -17,6 +18,7 @@ export function createRoutes(pool, mqttClient) {
   router.get('/health', handle(controller.health));
   router.get('/api/devices', handle(controller.devices));
   router.get('/api/export/training-relay-events', handle(controller.exportTrainingEvents));
+  router.get('/api/timeseries/export', handle(createTimeseriesController(pool).export));
   router.use('/api/devices/:deviceId', validateDeviceId);
   router.get('/api/devices/:deviceId/telemetry', handle(controller.telemetry));
   router.get('/api/devices/:deviceId/relay-logs', handle(controller.relayLogs));
